@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export type BackupStorageLocation =
+  | 'gcs'
   | 'control_plane'
   | 'vps_volume'
   | 'vps_agent_store'
@@ -48,6 +49,8 @@ export interface BackupStorageInfo {
 
 const LOCAL_BACKUP_FILE_RE =
   /^backup-\d+-[a-f0-9]+\.(zip|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar|gz|bz2|xz|zst|7z|rar)$/;
+const GCS_RELATIVE_BACKUP_RE =
+  /^srv-(\d+)\/(backup-\d+-[a-f0-9]+\.(zip|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar|gz|bz2|xz|zst|7z|rar))$/;
 const AGENT_STORE_FILE_RE =
   /^backup-[a-zA-Z0-9._-]+\.(zip|tar\.gz|tgz|tar\.bz2|tar\.xz|tar\.zst|tar|gz|bz2|xz|zst)$/;
 const VPS_VOLUME_BACKUP_RE =
@@ -74,14 +77,27 @@ export function isValidSha256Hex(value: unknown): value is string {
   return typeof value === 'string' && SHA256_HEX_RE.test(value.trim());
 }
 
+export function buildGcsStoragePath(serverId: number, filename: string): string | null {
+  if (!Number.isInteger(serverId) || serverId <= 0) return null;
+  if (!LOCAL_BACKUP_FILE_RE.test(filename)) return null;
+  return `gcs:srv-${serverId}/${filename}`;
+}
+
 export function classifyBackupStoragePath(
   serverId: number,
   storagePath: string | null | undefined
-): { location: BackupStorageLocation; filename?: string; normalizedPath?: string } {
+): { location: BackupStorageLocation; filename?: string; relativeKey?: string; normalizedPath?: string } {
   const raw = String(storagePath || '').trim();
   if (!raw) return { location: 'empty' };
   if (!Number.isInteger(serverId) || serverId <= 0) return { location: 'invalid' };
   if (raw.includes('\0') || raw.includes('\\') || raw.includes('..')) return { location: 'invalid' };
+
+  if (raw.startsWith('gcs:')) {
+    const rel = raw.slice('gcs:'.length);
+    const match = rel.match(GCS_RELATIVE_BACKUP_RE);
+    if (!match || Number(match[1]) !== serverId) return { location: 'invalid' };
+    return { location: 'gcs', filename: match[2], relativeKey: rel, normalizedPath: raw };
+  }
 
   if (raw.startsWith('local:')) {
     const filename = raw.slice('local:'.length);
@@ -194,6 +210,17 @@ export function inspectControlPlaneBackupOnDisk(
   opts?: { computeChecksum?: boolean }
 ): BackupStorageInfo {
   const cls = classifyBackupStoragePath(bk.serverId, bk.storagePath);
+
+  if (cls.location === 'gcs') {
+    return {
+      location: 'gcs',
+      state: 'remote_unverified',
+      fileExists: null,
+      restorable: false,
+      restoreBlockReason: 'GCS backup status has not been checked against object storage yet.',
+      recoveryHint: 'Refresh backup storage status or ensure GCS_BACKUP_BUCKET is configured and accessible.',
+    };
+  }
 
   if (cls.location === 'vps_volume' || cls.location === 'vps_agent_store') {
     const canRestoreFormat = isFormatRestorableOnAgent(bk.archiveFormat, bk.storagePath);
@@ -380,6 +407,192 @@ export function inspectControlPlaneBackupOnDisk(
   };
 }
 
+/**
+ * Non-blocking async variant of inspectControlPlaneBackupOnDisk.
+ * Streams SHA-256 hashing so large archives (366 MB+) never freeze the Express event loop
+ * or block TM Node Agent heartbeats / health checks.
+ */
+export async function inspectControlPlaneBackupOnDiskAsync(
+  bk: BackupRecordLike,
+  storageRoot: string = getBackupStorageRoot(),
+  opts?: { computeChecksum?: boolean }
+): Promise<BackupStorageInfo> {
+  const baseInfo = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: false });
+  if (!opts?.computeChecksum || baseInfo.location !== 'control_plane' || baseInfo.state !== 'available' || !baseInfo.fileExists) {
+    return baseInfo;
+  }
+  const filePath = resolveSafeControlPlaneBackupFile(bk.serverId, bk.storagePath, storageRoot);
+  if (!filePath) return baseInfo;
+
+  let actualChecksum: string;
+  try {
+    actualChecksum = await sha256FileAsync(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      location: 'control_plane',
+      state: 'missing',
+      fileExists: false,
+      restorable: false,
+      restoreBlockReason: `Failed to read archive "${bk.storagePath}" for integrity verification (${code || 'IO error'}).`,
+    };
+  }
+
+  let checksumMatches: boolean | null = null;
+  if (isValidSha256Hex(bk.checksum)) {
+    checksumMatches = actualChecksum.toLowerCase() === bk.checksum!.trim().toLowerCase();
+    if (!checksumMatches) {
+      return {
+        location: 'control_plane',
+        state: 'checksum_mismatch',
+        fileExists: true,
+        actualSizeBytes: baseInfo.actualSizeBytes ?? bk.sizeBytes,
+        actualChecksum,
+        sizeMatches: true,
+        checksumMatches: false,
+        restorable: false,
+        restoreBlockReason: `Archive SHA-256 mismatch: expected ${bk.checksum!.slice(0, 12)}..., found ${actualChecksum.slice(0, 12)}....`,
+        recoveryHint: 'Integrity verification failed. Do not restore this file; re-import a verified copy.',
+      };
+    }
+  }
+
+  return {
+    ...baseInfo,
+    actualChecksum,
+    checksumMatches,
+  };
+}
+
+export interface GcsObjectStatLike {
+  exists: boolean;
+  sizeBytes?: number | null;
+  sha256?: string | null;
+  error?: string | null;
+}
+
+/** Evaluates a backup stored in Google Cloud Storage (gcs:srv-<id>/backup-...) from live object metadata and optional streamed SHA-256. */
+export function inspectGcsBackupObject(
+  bk: BackupRecordLike,
+  stat: GcsObjectStatLike,
+  opts?: { gcsConfigured?: boolean; verifiedStreamSha256?: string | null }
+): BackupStorageInfo {
+  const cls = classifyBackupStoragePath(bk.serverId, bk.storagePath);
+  if (cls.location !== 'gcs' || !cls.filename) {
+    return {
+      location: 'invalid',
+      state: 'invalid_path',
+      fileExists: false,
+      restorable: false,
+      restoreBlockReason: 'GCS backup storage path is invalid or does not belong to this server.',
+    };
+  }
+
+  if (stat.error) {
+    return {
+      location: 'gcs',
+      state: 'missing',
+      fileExists: null,
+      restorable: false,
+      restoreBlockReason: `Google Cloud Storage could not verify "${cls.filename}": ${stat.error}`,
+      recoveryHint:
+        opts?.gcsConfigured === false
+          ? 'Configure GCS_BACKUP_BUCKET and IAM access (roles/storage.objectAdmin) on Cloud Run so stored GCS backups can be accessed.'
+          : 'Check GCS bucket IAM permissions and network connectivity, then click Verify.',
+    };
+  }
+
+  if (!stat.exists) {
+    return {
+      location: 'gcs',
+      state: 'missing',
+      fileExists: false,
+      restorable: false,
+      restoreBlockReason: `Object "${cls.filename}" was not found in Google Cloud Storage.`,
+      recoveryHint:
+        'Verify GCS_BACKUP_BUCKET and GCS_BACKUP_PREFIX match the bucket where this archive was uploaded. Existing database records are preserved.',
+    };
+  }
+
+  const actualSize = typeof stat.sizeBytes === 'number' && Number.isFinite(stat.sizeBytes) ? stat.sizeBytes : null;
+  const expectedSize = Number(bk.sizeBytes || 0);
+  const sizeMatches = expectedSize > 0 && actualSize !== null ? actualSize === expectedSize : true;
+  if (!sizeMatches) {
+    return {
+      location: 'gcs',
+      state: 'size_mismatch',
+      fileExists: true,
+      actualSizeBytes: actualSize,
+      sizeMatches: false,
+      restorable: false,
+      restoreBlockReason: `GCS object size mismatch: expected ${expectedSize} bytes, found ${actualSize} bytes.`,
+      recoveryHint: 'The stored object appears truncated or modified. Do not restore it; re-import a verified copy.',
+    };
+  }
+
+  const candidateSha = (opts?.verifiedStreamSha256 || stat.sha256 || '').trim().toLowerCase() || null;
+  let checksumMatches: boolean | null = null;
+  if (candidateSha && isValidSha256Hex(bk.checksum)) {
+    checksumMatches = candidateSha === bk.checksum!.trim().toLowerCase();
+    if (!checksumMatches) {
+      return {
+        location: 'gcs',
+        state: 'checksum_mismatch',
+        fileExists: true,
+        actualSizeBytes: actualSize,
+        actualChecksum: candidateSha,
+        sizeMatches: true,
+        checksumMatches: false,
+        restorable: false,
+        restoreBlockReason: `GCS object SHA-256 mismatch: expected ${bk.checksum!.slice(0, 12)}..., found ${candidateSha.slice(0, 12)}....`,
+        recoveryHint: 'Integrity verification failed. Do not restore this object; re-import a verified copy.',
+      };
+    }
+  }
+
+  const fmtLabel = String(bk.archiveFormat || '').toUpperCase() || 'ARCHIVE';
+  const nativeOnAgent = isFormatRestorableOnAgent(bk.archiveFormat, bk.storagePath);
+  const convertibleOnControlPlane = isFormatConvertibleForRestore(bk.archiveFormat, bk.storagePath);
+
+  if (!nativeOnAgent && !convertibleOnControlPlane) {
+    return {
+      location: 'gcs',
+      state: 'available',
+      fileExists: true,
+      actualSizeBytes: actualSize,
+      actualChecksum: candidateSha,
+      sizeMatches,
+      checksumMatches,
+      restorable: false,
+      formatRestorable: false,
+      deliveryMode: 'none',
+      requiresConversion: false,
+      conversionTargetFormat: null,
+      restoreBlockReason: `Single-file ${fmtLabel} streams cannot be auto-restored into the server root without a destination filename. Download it or upload inside a ZIP/TAR.GZ/7Z archive.`,
+      recoveryHint: 'Stored durably in Google Cloud Storage; Inspect and Download remain available.',
+    };
+  }
+
+  return {
+    location: 'gcs',
+    state: 'available',
+    fileExists: true,
+    actualSizeBytes: actualSize,
+    actualChecksum: candidateSha,
+    sizeMatches,
+    checksumMatches,
+    restorable: true,
+    formatRestorable: true,
+    deliveryMode: nativeOnAgent ? 'control_plane_stream' : 'control_plane_convert_stream',
+    requiresConversion: !nativeOnAgent,
+    conversionTargetFormat: nativeOnAgent ? null : 'tar.gz',
+    minAgentVersion: MIN_AGENT_VERSION_FOR_CP_RESTORE,
+    recoveryHint: nativeOnAgent
+      ? `Stored durably in Google Cloud Storage (${cls.filename}). Streamed directly to TM Node Agent v${MIN_AGENT_VERSION_FOR_CP_RESTORE}+ with SHA-256 verification.`
+      : `Stored durably in Google Cloud Storage (${cls.filename}). Safely converted from ${fmtLabel} → TAR.GZ before delivery to TM Node Agent v${MIN_AGENT_VERSION_FOR_CP_RESTORE}+.`,
+  };
+}
+
 export interface RestoreEligibilityCheck {
   key: string;
   label: string;
@@ -452,7 +665,9 @@ export function evaluateBackupRestoreEligibility(input: {
     'Archive Storage',
     storageOk,
     storageInfo.state === 'available'
-      ? `Verified archive exists in control-plane storage (${storageInfo.actualSizeBytes ?? backup.sizeBytes} bytes).`
+      ? storageInfo.location === 'gcs'
+        ? `Verified archive exists in Google Cloud Storage (${storageInfo.actualSizeBytes ?? backup.sizeBytes} bytes).`
+        : `Verified archive exists in control-plane storage (${storageInfo.actualSizeBytes ?? backup.sizeBytes} bytes).`
       : storageInfo.state === 'remote_unverified'
         ? 'Archive is tracked on the remote VPS node (agent verifies existence on disk before restore).'
         : storageInfo.restoreBlockReason || 'Backup archive is missing or failed storage safety checks.'
@@ -621,6 +836,16 @@ export function sha256FileSync(filePath: string): string {
   return hash.digest('hex');
 }
 
+export async function sha256FileAsync(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const rs = fs.createReadStream(filePath);
+    rs.on('data', (chunk) => hash.update(chunk));
+    rs.on('error', reject);
+    rs.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
 /**
  * Atomically moves or copies srcPath -> destPath (handling EXDEV across filesystems),
  * enforces mode 0600, fsyncs the file and parent dir, and verifies exact size + SHA-256 on disk.
@@ -730,23 +955,38 @@ export function scanServerBackupDirectory(
 }
 
 export interface BackupStorageHealth {
+  backend?: 'gcs' | 'local';
   persistentStorageConfigured: boolean;
+  gcsConfigured?: boolean;
+  gcsConnected?: boolean;
+  gcsBucket?: string;
+  gcsPrefix?: string;
+  gcsError?: string;
+  gcsCheckedAt?: string;
+  ephemeralRuntime?: boolean;
   writable: boolean;
   freeBytes: number | null;
   error?: string;
 }
 
+export function isEphemeralCloudRuntime(env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean((env['K_SERVICE'] || '').trim() || (env['CLOUD_RUN_JOB'] || '').trim());
+}
+
 export function checkBackupStorageHealth(
   storageRoot: string = getBackupStorageRoot(),
-  isCustomConfigured: boolean = Boolean((process.env['BACKUP_STORAGE_DIR'] || '').trim())
+  isCustomConfigured: boolean = Boolean((process.env['BACKUP_STORAGE_DIR'] || '').trim()),
+  env: Record<string, string | undefined> = process.env
 ): BackupStorageHealth {
   const root = path.resolve(storageRoot);
+  const ephemeralRuntime = isEphemeralCloudRuntime(env) && !isCustomConfigured;
   try {
     if (fs.existsSync(root)) {
       const st = fs.lstatSync(root);
       if (st.isSymbolicLink() || !st.isDirectory()) {
         return {
           persistentStorageConfigured: isCustomConfigured,
+          ephemeralRuntime,
           writable: false,
           freeBytes: null,
           error: 'BACKUP_STORAGE_DIR must be a regular directory, not a symlink or file.',
@@ -767,12 +1007,20 @@ export function checkBackupStorageHealth(
     }
     return {
       persistentStorageConfigured: isCustomConfigured,
+      ephemeralRuntime,
       writable: true,
       freeBytes: freeBytes !== null && Number.isFinite(freeBytes) ? freeBytes : null,
+      ...(ephemeralRuntime
+        ? {
+            error:
+              'Running on an ephemeral Cloud Run container without BACKUP_STORAGE_DIR. Uploaded backups can disappear after container restarts, redeploys, OOM events, or multi-instance routing.',
+          }
+        : {}),
     };
   } catch (err) {
     return {
       persistentStorageConfigured: isCustomConfigured,
+      ephemeralRuntime,
       writable: false,
       freeBytes: null,
       error: err instanceof Error ? err.message : 'Backup storage directory is not writable.',

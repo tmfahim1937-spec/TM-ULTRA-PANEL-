@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "7z-wasm": "^1.2.0",
+    "@google-cloud/storage": "^9.1.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/pg": "^8.23.1",

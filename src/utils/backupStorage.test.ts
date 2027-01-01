@@ -13,6 +13,7 @@ import {
   findMatchingResumableSession,
   getBackupStorageRoot,
   inspectControlPlaneBackupOnDisk,
+  inspectControlPlaneBackupOnDiskAsync,
   isValidRestoreDownloadPath,
   listResumableUploadSessions,
   persistBackupFileAtomically,
@@ -472,5 +473,72 @@ describe('backupStorage helpers', () => {
       assert.equal(gzInfo.restorable, false);
       assert.match(gzInfo.restoreBlockReason || '', /Single-file/i);
     });
+  });
+
+  it('detects ephemeral Cloud Run runtime when BACKUP_STORAGE_DIR is unset', () => {
+    withTempDir((root) => {
+      const eph = checkBackupStorageHealth(root, false, { K_SERVICE: 'tm-prod-service' });
+      assert.equal(eph.writable, true);
+      assert.equal(eph.ephemeralRuntime, true);
+      assert.match(eph.error || '', /BACKUP_STORAGE_DIR/);
+
+      const persistent = checkBackupStorageHealth(root, true, { K_SERVICE: 'tm-prod-service' });
+      assert.equal(persistent.writable, true);
+      assert.equal(persistent.ephemeralRuntime, false);
+      assert.equal(persistent.error, undefined);
+    });
+  });
+
+  it('verifies backup SHA-256 asynchronously without blocking', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-bk-async-'));
+    try {
+      const srvDir = path.join(root, 'srv-6');
+      fs.mkdirSync(srvDir, { recursive: true, mode: 0o700 });
+      const data = crypto.randomBytes(128 * 1024);
+      const sha = crypto.createHash('sha256').update(data).digest('hex');
+      const fname = `backup-18-${sha.slice(0, 12)}.7z`;
+      fs.writeFileSync(path.join(srvDir, fname), data, { mode: 0o600 });
+
+      const okInfo = await inspectControlPlaneBackupOnDiskAsync(
+        {
+          id: 18,
+          serverId: 6,
+          name: 'Async Test',
+          sizeBytes: data.length,
+          checksum: sha,
+          storagePath: `local:${fname}`,
+          archiveFormat: '7z',
+          sourceType: 'import',
+          status: 'verified',
+        },
+        root,
+        { computeChecksum: true }
+      );
+      assert.equal(okInfo.state, 'available');
+      assert.equal(okInfo.checksumMatches, true);
+      assert.equal(okInfo.actualChecksum, sha);
+      assert.equal(okInfo.restorable, true);
+
+      const badInfo = await inspectControlPlaneBackupOnDiskAsync(
+        {
+          id: 18,
+          serverId: 6,
+          name: 'Async Test',
+          sizeBytes: data.length,
+          checksum: 'f'.repeat(64),
+          storagePath: `local:${fname}`,
+          archiveFormat: '7z',
+          sourceType: 'import',
+          status: 'verified',
+        },
+        root,
+        { computeChecksum: true }
+      );
+      assert.equal(badInfo.state, 'checksum_mismatch');
+      assert.equal(badInfo.checksumMatches, false);
+      assert.equal(badInfo.restorable, false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

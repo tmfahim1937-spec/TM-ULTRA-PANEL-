@@ -96,7 +96,15 @@ interface ResumableUploadInfo {
 }
 
 interface StorageHealthInfo {
+  backend?: 'gcs' | 'local';
   persistentStorageConfigured: boolean;
+  gcsConfigured?: boolean;
+  gcsConnected?: boolean;
+  gcsBucket?: string;
+  gcsPrefix?: string;
+  gcsError?: string;
+  gcsCheckedAt?: string;
+  ephemeralRuntime?: boolean;
   writable: boolean;
   freeBytes: number | null;
   error?: string;
@@ -302,9 +310,10 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     }
   }, []);
 
-  const loadBackups = useCallback(async () => {
+  const loadBackups = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     try {
+      const qs = forceRefresh ? '?refresh=1' : '';
       const data = await apiFetch<{
         backups: BackupRecord[];
         storageUsageBytes: number;
@@ -317,7 +326,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         retentionDays: number;
         maxUploadBytes?: number;
         chunkSizeBytes?: number;
-      }>(`/api/servers/${serverId}/backups`);
+      }>(`/api/servers/${serverId}/backups${qs}`);
       setBackups(data.backups || []);
       setStorageUsageBytes(data.storageUsageBytes || 0);
       setS3Configured(Boolean(data.s3Configured));
@@ -916,24 +925,80 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-black/20">
-          <div className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
-            <Archive className="h-3.5 w-3.5 text-amber-500" /> Off-node S3 Storage
+          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+            <span className="inline-flex items-center gap-2">
+              <Archive className="h-3.5 w-3.5 text-amber-500" /> Persistent Storage (GCS)
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadBackups(true)}
+              disabled={loading}
+              className="text-[10px] font-medium text-sky-600 hover:underline disabled:opacity-50 dark:text-sky-400"
+            >
+              Check
+            </button>
           </div>
           <p className="mt-1 text-sm font-semibold text-slate-900 dark:text-white">
-            {s3Configured ? 'Configured' : 'Local / VPS only'}
+            {storageHealth?.gcsConnected
+              ? 'Connected'
+              : storageHealth?.gcsConfigured
+                ? 'Connection Error'
+                : s3Configured
+                  ? 'S3 Configured'
+                  : 'Not Configured'}
           </p>
-          <p className="text-[11px] text-slate-500">
-            {s3Configured ? 'Automated off-site backup target ready' : 'Set S3_BUCKET env vars for off-node sync'}
+          <p className="truncate text-[11px] text-slate-500">
+            {storageHealth?.gcsConnected && storageHealth.gcsBucket
+              ? `gs://${storageHealth.gcsBucket}/${storageHealth.gcsPrefix || 'tm-hosting/backups'}`
+              : storageHealth?.gcsConfigured && storageHealth.gcsBucket
+                ? `Bucket: ${storageHealth.gcsBucket}`
+                : 'Set GCS_BACKUP_BUCKET for durable storage'}
           </p>
         </div>
       </div>
 
-      {!s3Configured && !persistentStorageConfigured && (
-        <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+      {storageHealth?.gcsConfigured && !storageHealth.gcsConnected && (
+        <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-900 dark:text-rose-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+          <div className="space-y-1 text-[11px] leading-relaxed">
+            <p>
+              <strong>Google Cloud Storage is configured but not connected:</strong>{' '}
+              {storageHealth.gcsError || 'Unable to verify bucket access.'}
+            </p>
+            <p>
+              Verify bucket <span className="font-mono">{storageHealth.gcsBucket}</span> exists, grant{' '}
+              <span className="font-mono">roles/storage.objectAdmin</span> to the Cloud Run runtime service account (or set{' '}
+              <span className="font-mono">GCS_SERVICE_ACCOUNT_JSON</span>), then click <strong>Check</strong>. New imports are paused until GCS is reachable so they are never silently dropped onto ephemeral disk.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {!storageHealth?.gcsConfigured && !s3Configured && !persistentStorageConfigured && (
+        <div
+          className={`flex items-start gap-2 rounded-xl border p-3 text-xs ${
+            storageHealth?.ephemeralRuntime
+              ? 'border-rose-500/35 bg-rose-500/10 text-rose-900 dark:text-rose-200'
+              : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+          }`}
+        >
+          <AlertTriangle
+            className={`mt-0.5 h-4 w-4 shrink-0 ${
+              storageHealth?.ephemeralRuntime ? 'text-rose-500' : 'text-amber-500'
+            }`}
+          />
           <p className="text-[11px] leading-relaxed">
-            Control-plane imports use default local storage (<span className="font-mono">data/backups</span>). Set{' '}
-            <span className="font-mono">BACKUP_STORAGE_DIR</span> to a persistent mounted volume (or configure S3) so imported archives survive restarts and redeploys. VPS snapshots remain safely on the node.
+            {storageHealth?.ephemeralRuntime ? (
+              <>
+                <strong>Ephemeral Cloud Run storage detected.</strong> Neither <span className="font-mono">GCS_BACKUP_BUCKET</span> nor <span className="font-mono">BACKUP_STORAGE_DIR</span> is configured. Imported archives are saved to temporary container disk (<span className="font-mono">data/backups</span>) and can vanish on restart, redeploy, memory limit, or multi-instance routing. Create a private GCS bucket, grant <span className="font-mono">roles/storage.objectAdmin</span>, and set <span className="font-mono">GCS_BACKUP_BUCKET</span> in deployment env vars.
+              </>
+            ) : (
+              <>
+                Control-plane imports use default local storage (<span className="font-mono">data/backups</span>). Set{' '}
+                <span className="font-mono">GCS_BACKUP_BUCKET</span> (recommended for Cloud Run) or{' '}
+                <span className="font-mono">BACKUP_STORAGE_DIR</span> to a persistent volume so imported archives survive restarts and redeploys. VPS snapshots remain safely on the node.
+              </>
+            )}
           </p>
         </div>
       )}
@@ -1097,18 +1162,26 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
             {storageHealth && (
               <span
                 className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                  !storageHealth.writable
-                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                    : storageHealth.persistentStorageConfigured
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  storageHealth.gcsConnected
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : !storageHealth.writable || storageHealth.ephemeralRuntime || (storageHealth.gcsConfigured && !storageHealth.gcsConnected)
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : storageHealth.persistentStorageConfigured
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
                 }`}
               >
-                {!storageHealth.writable
-                  ? 'Storage Not Writable'
-                  : storageHealth.persistentStorageConfigured
-                    ? `Persistent Volume${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`
-                    : `Local Disk${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`}
+                {storageHealth.gcsConnected
+                  ? `GCS Persistent${storageHealth.gcsBucket ? ` · ${storageHealth.gcsBucket}` : ''}`
+                  : storageHealth.gcsConfigured && !storageHealth.gcsConnected
+                    ? 'GCS Disconnected'
+                    : !storageHealth.writable
+                      ? 'Storage Not Writable'
+                      : storageHealth.ephemeralRuntime
+                        ? `Ephemeral Disk${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`
+                        : storageHealth.persistentStorageConfigured
+                          ? `Persistent Volume${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`
+                          : `Local Disk${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`}
               </span>
             )}
           </div>
@@ -1454,7 +1527,9 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                               bk.storageInfo.state === 'invalid_path' ||
                               bk.storageInfo.state === 'symlink_blocked'
                                 ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                                : bk.storageInfo.location === 'vps_volume' || bk.storageInfo.location === 'vps_agent_store'
+                                : bk.storageInfo.location === 'gcs' ||
+                                    bk.storageInfo.location === 'vps_volume' ||
+                                    bk.storageInfo.location === 'vps_agent_store'
                                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                                   : 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                             }`}
@@ -1465,13 +1540,15 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                                 ? 'Size Mismatch'
                                 : bk.storageInfo.state === 'checksum_mismatch'
                                   ? 'Checksum Mismatch'
-                                  : bk.storageInfo.location === 'vps_volume'
-                                    ? 'VPS Node'
-                                    : bk.storageInfo.location === 'vps_agent_store'
-                                      ? 'VPS Store'
-                                      : bk.storageInfo.location === 'control_plane'
-                                        ? 'Control Plane'
-                                        : 'Unlinked'}
+                                  : bk.storageInfo.location === 'gcs'
+                                    ? 'GCS Persistent'
+                                    : bk.storageInfo.location === 'vps_volume'
+                                      ? 'VPS Node'
+                                      : bk.storageInfo.location === 'vps_agent_store'
+                                        ? 'VPS Store'
+                                        : bk.storageInfo.location === 'control_plane'
+                                          ? 'Control Plane'
+                                          : 'Unlinked'}
                           </span>
                         )}
                         {bk.isAutomatic && (

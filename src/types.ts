@@ -256,7 +256,7 @@ export interface BackupRecord {
   isAutomatic: boolean;
   createdAt: string;
   storageInfo?: {
-    location: 'control_plane' | 'vps_volume' | 'vps_agent_store' | 'empty' | 'invalid';
+    location: 'gcs' | 'control_plane' | 'vps_volume' | 'vps_agent_store' | 'empty' | 'invalid';
     state:
       | 'available'
       | 'remote_unverified'

@@ -28,12 +28,15 @@ import {
 } from '../../utils/archiveFormats.ts';
 import {
   appendVerifiedUploadChunk,
+  buildGcsStoragePath,
   checkBackupStorageHealth,
   classifyBackupStoragePath,
   evaluateBackupRestoreEligibility,
   findMatchingResumableSession,
   getBackupStorageRoot,
   inspectControlPlaneBackupOnDisk,
+  inspectControlPlaneBackupOnDiskAsync,
+  inspectGcsBackupObject,
   isValidSha256Hex,
   listResumableUploadSessions,
   persistBackupFileAtomically,
@@ -41,10 +44,23 @@ import {
   resolveSafeControlPlaneBackupFile,
   scanServerBackupDirectory,
   writeUploadMetaAtomic,
+  type BackupStorageHealth,
+  type BackupStorageInfo,
   type UploadSessionMeta,
 } from '../../utils/backupStorage.ts';
 import { computeEffectiveNodeStatus, formatNodeStatusLabel } from '../../utils/controlPlane.ts';
 import { convertBackupForExport, sha256File, validateArchiveFile } from '../archiveEngine.ts';
+import {
+  checkGcsStorageHealth,
+  createGcsReadStream,
+  deleteGcsObjectSafe,
+  downloadGcsObjectToTempFile,
+  getGcsStorageConfig,
+  shouldUseGcsForNewImports,
+  statGcsObject,
+  uploadFileToGcsStream,
+  verifyGcsObjectStreamIntegrity,
+} from '../gcsStorage.ts';
 
 export const backupsRouter = express.Router();
 
@@ -55,6 +71,78 @@ function getStoragePaths() {
     stagingRoot: path.resolve(root, '.uploads'),
     isCustomConfigured: Boolean((process.env['BACKUP_STORAGE_DIR'] || '').trim()),
   };
+}
+
+async function getCombinedBackupStorageHealth(opts?: { forceRefresh?: boolean }): Promise<BackupStorageHealth> {
+  const { root, isCustomConfigured } = getStoragePaths();
+  const local = checkBackupStorageHealth(root, isCustomConfigured);
+  const gcs = await checkGcsStorageHealth({ forceRefresh: opts?.forceRefresh });
+
+  if (gcs.configured) {
+    return {
+      backend: 'gcs',
+      persistentStorageConfigured: gcs.connected,
+      gcsConfigured: true,
+      gcsConnected: gcs.connected,
+      gcsBucket: gcs.bucket,
+      gcsPrefix: gcs.prefix,
+      ...(gcs.error ? { gcsError: gcs.error } : {}),
+      gcsCheckedAt: gcs.checkedAt,
+      ephemeralRuntime: !gcs.connected && Boolean(local.ephemeralRuntime),
+      writable: gcs.connected,
+      freeBytes: local.freeBytes,
+      ...(gcs.error ? { error: gcs.error } : {}),
+    };
+  }
+
+  return {
+    ...local,
+    backend: 'local',
+    gcsConfigured: false,
+    gcsConnected: false,
+    ...(gcs.error ? { gcsError: gcs.error } : {}),
+    gcsCheckedAt: gcs.checkedAt,
+  };
+}
+
+async function resolveBackupStorageInfoAsync(
+  bk: typeof backups.$inferSelect,
+  storageRoot: string,
+  opts?: { computeChecksum?: boolean }
+): Promise<BackupStorageInfo> {
+  const cls = classifyBackupStoragePath(bk.serverId, bk.storagePath);
+  if (cls.location === 'gcs' && cls.relativeKey) {
+    const gcsCfg = getGcsStorageConfig();
+    if (!gcsCfg.configured || gcsCfg.configError) {
+      return inspectGcsBackupObject(
+        bk,
+        { exists: false, error: gcsCfg.configError || 'GCS_BACKUP_BUCKET is not configured.' },
+        { gcsConfigured: false }
+      );
+    }
+    const stat = await statGcsObject(cls.relativeKey);
+    if (opts?.computeChecksum && stat.exists && !stat.error) {
+      const expectedSize = Number(bk.sizeBytes || 0);
+      if (expectedSize <= 0 || stat.sizeBytes === expectedSize) {
+        try {
+          const verified = await verifyGcsObjectStreamIntegrity(cls.relativeKey, expectedSize, bk.checksum);
+          return inspectGcsBackupObject(
+            bk,
+            { exists: true, sizeBytes: verified.sizeBytes, sha256: verified.sha256 },
+            { gcsConfigured: true, verifiedStreamSha256: verified.sha256 }
+          );
+        } catch (err) {
+          return inspectGcsBackupObject(
+            bk,
+            { exists: false, error: err instanceof Error ? err.message : 'Failed to stream GCS object for verification.' },
+            { gcsConfigured: true }
+          );
+        }
+      }
+    }
+    return inspectGcsBackupObject(bk, stat, { gcsConfigured: true });
+  }
+  return inspectControlPlaneBackupOnDiskAsync(bk, storageRoot, opts);
 }
 
 const MAX_DIRECT_IMPORT_BYTES = 100 * 1024 * 1024; // 100 MB for legacy single-request import
@@ -154,17 +242,28 @@ async function requireBackupServerAccess(
   return null;
 }
 
-// 1. Capabilities endpoint (dynamic limits + format specs + storage health)
-backupsRouter.get('/backups/capabilities', requireAuth, (_req, res) => {
+// 1. Capabilities endpoint (dynamic limits + format specs + live storage health)
+backupsRouter.get('/backups/capabilities', requireAuth, async (req, res) => {
   const { maxUploadBytes, chunkSizeBytes } = getBackupUploadLimits();
-  const { root, isCustomConfigured } = getStoragePaths();
+  const forceRefresh = req.query['refresh'] === '1';
+  const storageHealth = await getCombinedBackupStorageHealth({ forceRefresh });
   res.json({
     maxUploadBytes,
     chunkSizeBytes,
     maxDirectImportBytes: MAX_DIRECT_IMPORT_BYTES,
     supportedImportFormats: SUPPORTED_IMPORT_FORMATS,
     supportedExportFormats: EXPORT_FORMAT_SPECS,
-    storageHealth: checkBackupStorageHealth(root, isCustomConfigured),
+    storageHealth,
+  });
+});
+
+// 1b. Storage health & GCS connectivity diagnostics endpoint (never leaks secrets)
+backupsRouter.get('/backups/storage-health', requireAuth, async (req, res) => {
+  const forceRefresh = req.query['refresh'] === '1';
+  const storageHealth = await getCombinedBackupStorageHealth({ forceRefresh });
+  res.json({
+    ok: storageHealth.writable && (!storageHealth.gcsConfigured || Boolean(storageHealth.gcsConnected)),
+    storageHealth,
   });
 });
 
@@ -248,13 +347,14 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
   const srv = await requireBackupServerAccess(req, res, serverId);
   if (!srv) return;
 
-  const [rows, restoreCtx, storageCfgRows] = await Promise.all([
+  const forceRefresh = req.query['refresh'] === '1';
+  const [rows, restoreCtx, storageCfgRows, storageHealth] = await Promise.all([
     db.select().from(backups).where(eq(backups.serverId, srv.id)).orderBy(desc(backups.createdAt)),
     getServerRestoreContext(srv),
     db.select().from(backupStorageConfigs).limit(1),
+    getCombinedBackupStorageHealth({ forceRefresh }),
   ]);
-  const { root: storageRoot, stagingRoot, isCustomConfigured } = getStoragePaths();
-  const storageHealth = checkBackupStorageHealth(storageRoot, isCustomConfigured);
+  const { root: storageRoot, stagingRoot } = getStoragePaths();
   const activeUploads = listResumableUploadSessions(stagingRoot, req.dbUser!.id, srv.id, STAGING_TTL_MS).map((u) => ({
     uploadId: u.uploadId,
     fileName: u.fileName,
@@ -270,24 +370,30 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     progressPercent: u.totalSize > 0 ? Math.round((u.bytesReceived / u.totalSize) * 100) : 0,
     updatedAtMs: u.updatedAtMs || u.createdAtMs,
   }));
-  const enrichedBackups = rows.map((b) => {
-    const storageInfo = inspectControlPlaneBackupOnDisk(b, storageRoot, { computeChecksum: false });
-    const restoreEligibility = evaluateBackupRestoreEligibility({
-      backup: b,
-      storageInfo,
-      nodeAssigned: Boolean(restoreCtx.nodeInfo),
-      nodeStatus: restoreCtx.nodeInfo?.effectiveStatus ?? null,
-      nodeStatusLabel: restoreCtx.nodeInfo?.effectiveStatusLabel ?? null,
-      agentVersion: restoreCtx.nodeInfo?.agentVersion ?? null,
-      serverStatus: srv.status,
-      activeRestoreOpId: restoreCtx.activeRestoreOp?.id ?? null,
-    });
-    return {
-      ...b,
-      storageInfo,
-      restoreEligibility,
-    };
-  });
+  const enrichedBackups = await Promise.all(
+    rows.map(async (b) => {
+      const cls = classifyBackupStoragePath(b.serverId, b.storagePath);
+      const storageInfo =
+        cls.location === 'gcs'
+          ? await resolveBackupStorageInfoAsync(b, storageRoot, { computeChecksum: false })
+          : inspectControlPlaneBackupOnDisk(b, storageRoot, { computeChecksum: false });
+      const restoreEligibility = evaluateBackupRestoreEligibility({
+        backup: b,
+        storageInfo,
+        nodeAssigned: Boolean(restoreCtx.nodeInfo),
+        nodeStatus: restoreCtx.nodeInfo?.effectiveStatus ?? null,
+        nodeStatusLabel: restoreCtx.nodeInfo?.effectiveStatusLabel ?? null,
+        agentVersion: restoreCtx.nodeInfo?.agentVersion ?? null,
+        serverStatus: srv.status,
+        activeRestoreOpId: restoreCtx.activeRestoreOp?.id ?? null,
+      });
+      return {
+        ...b,
+        storageInfo,
+        restoreEligibility,
+      };
+    })
+  );
   const storageUsageBytes = rows.reduce((sum, b) => sum + (b.sizeBytes || 0), 0);
   const storageCfg = storageCfgRows[0];
   const { maxUploadBytes, chunkSizeBytes } = getBackupUploadLimits();
@@ -296,7 +402,7 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     backups: enrichedBackups,
     storageUsageBytes,
     s3Configured: Boolean((process.env['S3_BUCKET'] || '').trim() && (process.env['S3_ACCESS_KEY_ID'] || '').trim()),
-    persistentStorageConfigured: isCustomConfigured,
+    persistentStorageConfigured: storageHealth.persistentStorageConfigured,
     storageHealth,
     serverStatus: srv.status,
     nodeInfo: restoreCtx.nodeInfo,
@@ -494,12 +600,13 @@ backupsRouter.post('/servers/:id/backups/uploads/init', requireAuth, async (req:
     return;
   }
 
-  const { root, stagingRoot, isCustomConfigured } = getStoragePaths();
-  const health = checkBackupStorageHealth(root, isCustomConfigured);
+  const { stagingRoot } = getStoragePaths();
+  const health = await getCombinedBackupStorageHealth();
   if (!health.writable) {
     res.status(503).json({
-      error: health.error || 'Backup storage directory is not writable. Check BACKUP_STORAGE_DIR permissions.',
-      code: 'STORAGE_NOT_WRITABLE',
+      error: health.error || 'Backup storage is not writable. Check GCS_BACKUP_BUCKET / BACKUP_STORAGE_DIR configuration.',
+      code: health.gcsConfigured && !health.gcsConnected ? 'GCS_UNAVAILABLE' : 'STORAGE_NOT_WRITABLE',
+      storageHealth: health,
     });
     return;
   }
@@ -765,34 +872,72 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
       })
       .returning();
 
-    const serverDir = getSafeServerBackupDir(srv.id);
     const filename = `backup-${row.id}-${checksum.slice(0, 12)}${formatSpec.primaryExt}`;
-    const targetPath = path.resolve(serverDir, filename);
-    if (!targetPath.startsWith(serverDir + path.sep)) {
-      await db
-        .update(backups)
-        .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid backup storage destination.' })
-        .where(eq(backups.id, row.id));
-      res.status(400).json({ error: 'Invalid backup storage destination.' });
-      return;
-    }
-
+    let finalStoragePath = `local:${filename}`;
     let persisted: { sizeBytes: number; checksum: string };
-    try {
-      persisted = persistBackupFileAtomically(partPath, targetPath, st.size, checksum);
-    } catch (persistErr) {
-      const msg = persistErr instanceof Error ? persistErr.message : 'Failed to store archive durably on disk.';
-      await db
-        .update(backups)
-        .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
-        .where(eq(backups.id, row.id));
-      throw persistErr;
+
+    if (shouldUseGcsForNewImports()) {
+      const gcsPath = buildGcsStoragePath(srv.id, filename);
+      if (!gcsPath) {
+        await db
+          .update(backups)
+          .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid GCS backup storage destination.' })
+          .where(eq(backups.id, row.id));
+        res.status(400).json({ error: 'Invalid GCS backup storage destination.' });
+        return;
+      }
+      const relativeKey = gcsPath.slice('gcs:'.length);
+      try {
+        const gcsRes = await uploadFileToGcsStream(partPath, relativeKey, {
+          expectedSizeBytes: st.size,
+          expectedSha256: checksum,
+          contentType: formatSpec.mimeType,
+          serverId: srv.id,
+          backupId: row.id,
+          archiveFormat: validation.format,
+        });
+        persisted = { sizeBytes: gcsRes.sizeBytes, checksum: gcsRes.sha256 };
+        finalStoragePath = gcsPath;
+      } catch (gcsErr) {
+        const msg = gcsErr instanceof Error ? gcsErr.message : 'Failed to upload archive to Google Cloud Storage.';
+        await db
+          .update(backups)
+          .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
+          .where(eq(backups.id, row.id));
+        cleanupStage = false;
+        res.status(503).json({
+          error: `Persistent GCS upload failed (your uploaded chunks were kept so you can retry): ${msg}`,
+          code: 'GCS_UPLOAD_FAILED',
+        });
+        return;
+      }
+    } else {
+      const serverDir = getSafeServerBackupDir(srv.id);
+      const targetPath = path.resolve(serverDir, filename);
+      if (!targetPath.startsWith(serverDir + path.sep)) {
+        await db
+          .update(backups)
+          .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid backup storage destination.' })
+          .where(eq(backups.id, row.id));
+        res.status(400).json({ error: 'Invalid backup storage destination.' });
+        return;
+      }
+      try {
+        persisted = persistBackupFileAtomically(partPath, targetPath, st.size, checksum);
+      } catch (persistErr) {
+        const msg = persistErr instanceof Error ? persistErr.message : 'Failed to store archive durably on disk.';
+        await db
+          .update(backups)
+          .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
+          .where(eq(backups.id, row.id));
+        throw persistErr;
+      }
     }
 
     const [updated] = await db
       .update(backups)
       .set({
-        storagePath: `local:${filename}`,
+        storagePath: finalStoragePath,
         sizeBytes: persisted.sizeBytes,
         checksum: persisted.checksum,
         progressPercent: 100,
@@ -810,6 +955,7 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
       resourceId: String(updated.id),
       details: {
         serverId: srv.id,
+        storageBackend: finalStoragePath.startsWith('gcs:') ? 'gcs' : 'local',
         format: validation.format,
         sizeBytes: st.size,
         checksum,
@@ -961,33 +1107,67 @@ backupsRouter.post(
         })
         .returning();
 
-      const serverDir = getSafeServerBackupDir(srv.id);
       const filename = `backup-${row.id}-${checksum.slice(0, 12)}${formatSpec.primaryExt}`;
-      const targetPath = path.resolve(serverDir, filename);
-      if (!targetPath.startsWith(serverDir + path.sep)) {
-        await db
-          .update(backups)
-          .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid backup storage destination.' })
-          .where(eq(backups.id, row.id));
-        res.status(400).json({ error: 'Invalid backup storage destination.' });
-        return;
-      }
+      let finalStoragePath = `local:${filename}`;
       let persisted: { sizeBytes: number; checksum: string };
-      try {
-        persisted = persistBackupFileAtomically(tmpFile, targetPath, archiveBuffer.length, checksum);
-      } catch (persistErr) {
-        const msg = persistErr instanceof Error ? persistErr.message : 'Failed to store archive durably on disk.';
-        await db
-          .update(backups)
-          .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
-          .where(eq(backups.id, row.id));
-        throw persistErr;
+
+      if (shouldUseGcsForNewImports()) {
+        const gcsPath = buildGcsStoragePath(srv.id, filename);
+        if (!gcsPath) {
+          await db
+            .update(backups)
+            .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid GCS backup storage destination.' })
+            .where(eq(backups.id, row.id));
+          res.status(400).json({ error: 'Invalid GCS backup storage destination.' });
+          return;
+        }
+        try {
+          const gcsRes = await uploadFileToGcsStream(tmpFile, gcsPath.slice('gcs:'.length), {
+            expectedSizeBytes: archiveBuffer.length,
+            expectedSha256: checksum,
+            contentType: formatSpec.mimeType,
+            serverId: srv.id,
+            backupId: row.id,
+            archiveFormat: validation.format,
+          });
+          persisted = { sizeBytes: gcsRes.sizeBytes, checksum: gcsRes.sha256 };
+          finalStoragePath = gcsPath;
+        } catch (gcsErr) {
+          const msg = gcsErr instanceof Error ? gcsErr.message : 'Failed to upload archive to Google Cloud Storage.';
+          await db
+            .update(backups)
+            .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
+            .where(eq(backups.id, row.id));
+          res.status(503).json({ error: `Persistent GCS upload failed: ${msg}`, code: 'GCS_UPLOAD_FAILED' });
+          return;
+        }
+      } else {
+        const serverDir = getSafeServerBackupDir(srv.id);
+        const targetPath = path.resolve(serverDir, filename);
+        if (!targetPath.startsWith(serverDir + path.sep)) {
+          await db
+            .update(backups)
+            .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid backup storage destination.' })
+            .where(eq(backups.id, row.id));
+          res.status(400).json({ error: 'Invalid backup storage destination.' });
+          return;
+        }
+        try {
+          persisted = persistBackupFileAtomically(tmpFile, targetPath, archiveBuffer.length, checksum);
+        } catch (persistErr) {
+          const msg = persistErr instanceof Error ? persistErr.message : 'Failed to store archive durably on disk.';
+          await db
+            .update(backups)
+            .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
+            .where(eq(backups.id, row.id));
+          throw persistErr;
+        }
       }
 
       const [updated] = await db
         .update(backups)
         .set({
-          storagePath: `local:${filename}`,
+          storagePath: finalStoragePath,
           sizeBytes: persisted.sizeBytes,
           checksum: persisted.checksum,
           progressPercent: 100,
@@ -1005,6 +1185,7 @@ backupsRouter.post(
         resourceId: String(updated.id),
         details: {
           serverId: srv.id,
+          storageBackend: finalStoragePath.startsWith('gcs:') ? 'gcs' : 'local',
           format: validation.format,
           sizeBytes: archiveBuffer.length,
           checksum,
@@ -1051,9 +1232,9 @@ backupsRouter.get('/servers/:id/backups/:backupId/inspect', requireAuth, async (
     return;
   }
   const storageRoot = getStoragePaths().root;
-  const info = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
-  const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
-  if (info.location === 'vps_volume' || info.location === 'vps_agent_store') {
+  const cls = classifyBackupStoragePath(srv.id, bk.storagePath);
+  if (cls.location === 'vps_volume' || cls.location === 'vps_agent_store') {
+    const info = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: false });
     res.status(409).json({
       error: `Backup #${bk.id} is stored on the remote VPS node (${bk.storagePath}). Remote content inspection is not available from the control plane, but TM Node Agent verifies existence, exact size, and SHA-256 before restoring.`,
       code: 'REMOTE_VPS_ARCHIVE',
@@ -1061,6 +1242,44 @@ backupsRouter.get('/servers/:id/backups/:backupId/inspect', requireAuth, async (
     });
     return;
   }
+
+  if (cls.location === 'gcs' && cls.relativeKey) {
+    const ext = FORMAT_BY_ID[bk.archiveFormat as ArchiveFormatId]?.primaryExt || '.bin';
+    let dl: { filePath: string; sizeBytes: number; sha256: string; cleanup: () => void } | null = null;
+    try {
+      dl = await downloadGcsObjectToTempFile(cls.relativeKey, ext);
+      const info = inspectGcsBackupObject(
+        bk,
+        { exists: true, sizeBytes: dl.sizeBytes, sha256: dl.sha256 },
+        { gcsConfigured: true, verifiedStreamSha256: dl.sha256 }
+      );
+      if (info.state !== 'available') {
+        res.status(409).json({
+          error: info.restoreBlockReason || 'GCS archive failed integrity verification.',
+          code: info.state.toUpperCase(),
+          recoveryHint: info.recoveryHint,
+          storageInfo: info,
+        });
+        return;
+      }
+      const validation = await validateArchiveFile(dl.filePath, {
+        originalFilename: `${bk.name}.${bk.archiveFormat}`,
+        skipIntegrityTest: bk.status === 'verified',
+      });
+      res.json({ backupId: bk.id, name: bk.name, storageInfo: info, validation });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect archive from Google Cloud Storage.',
+        code: 'GCS_INSPECT_FAILED',
+      });
+    } finally {
+      dl?.cleanup();
+    }
+    return;
+  }
+
+  const info = await inspectControlPlaneBackupOnDiskAsync(bk, storageRoot, { computeChecksum: true });
+  const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
   if (!filePath || !info.fileExists || info.state !== 'available') {
     res.status(info.state === 'size_mismatch' || info.state === 'checksum_mismatch' ? 409 : 404).json({
       error: info.restoreBlockReason || 'Backup file could not be located in storage.',
@@ -1070,7 +1289,10 @@ backupsRouter.get('/servers/:id/backups/:backupId/inspect', requireAuth, async (
     });
     return;
   }
-  const validation = await validateArchiveFile(filePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
+  const validation = await validateArchiveFile(filePath, {
+    originalFilename: `${bk.name}.${bk.archiveFormat}`,
+    skipIntegrityTest: bk.status === 'verified',
+  });
   res.json({ backupId: bk.id, name: bk.name, storageInfo: info, validation });
 });
 
@@ -1093,8 +1315,8 @@ backupsRouter.post('/servers/:id/backups/:backupId/verify', requireAuth, async (
     return;
   }
 
-  const info = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: true });
-  if (info.location === 'control_plane') {
+  const info = await resolveBackupStorageInfoAsync(bk, getStoragePaths().root, { computeChecksum: true });
+  if (info.location === 'control_plane' || info.location === 'gcs') {
     if (info.state === 'available') {
       const [updated] = await db
         .update(backups)
@@ -1232,16 +1454,98 @@ backupsRouter.get('/servers/:id/backups/:backupId/download', requireAuth, async 
     return;
   }
   const cls = classifyBackupStoragePath(srv.id, bk.storagePath);
-  const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
-  const info = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: false });
+  const storedFormatSpec = getFormatSpec(bk.archiveFormat);
+  const storedFormat = (storedFormatSpec?.id || 'zip') as ArchiveFormatId;
+  const reqFormatRaw = String(req.query['format'] || 'original').toLowerCase().trim();
+  const safeStem = sanitizeBackupDownloadName(bk.name, `backup-${bk.id}`);
+
   if (cls.location === 'vps_volume' || cls.location === 'vps_agent_store') {
+    const info = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: false });
     res.status(409).json({
-      error: `This archive is stored on the remote VPS node (${bk.storagePath}). Download it directly from the VPS (SFTP/SSH) or configure off-node S3 storage.`,
+      error: `This archive is stored on the remote VPS node (${bk.storagePath}). Download it directly from the VPS (SFTP/SSH) or configure off-node GCS/S3 storage.`,
       code: 'REMOTE_VPS_ARCHIVE',
       storageInfo: info,
     });
     return;
   }
+
+  // GCS-backed download/export: stream directly for original format (ZERO RAM /tmp copy!)
+  if (cls.location === 'gcs' && cls.relativeKey) {
+    const info = await resolveBackupStorageInfoAsync(bk, getStoragePaths().root, { computeChecksum: false });
+    if (info.state !== 'available' || !info.fileExists) {
+      res.status(info.state === 'size_mismatch' ? 409 : 404).json({
+        error: info.restoreBlockReason || 'Backup object could not be located in Google Cloud Storage.',
+        code: info.state === 'missing' ? 'ARCHIVE_MISSING_IN_STORAGE' : info.state.toUpperCase(),
+        recoveryHint: info.recoveryHint,
+        storageInfo: info,
+      });
+      return;
+    }
+
+    if (!reqFormatRaw || reqFormatRaw === 'original' || reqFormatRaw === storedFormat) {
+      const spec = FORMAT_BY_ID[storedFormat] || FORMAT_BY_ID.zip;
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', spec.mimeType);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeStem}${spec.primaryExt}"`);
+      if (info.actualSizeBytes) res.setHeader('Content-Length', String(info.actualSizeBytes));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-TM-Archive-Format', spec.id);
+      const rs = createGcsReadStream(cls.relativeKey);
+      rs.on('error', () => {
+        if (!res.headersSent) res.status(503).json({ error: 'Failed to stream backup from Google Cloud Storage.' });
+        else res.end();
+      });
+      rs.pipe(res);
+      return;
+    }
+
+    const targetSpec = getFormatSpec(reqFormatRaw);
+    if (!targetSpec || !targetSpec.canExport) {
+      res.status(400).json({
+        error: `Unsupported export format "${reqFormatRaw}". Supported export formats: ${EXPORT_FORMAT_SPECS.map((f) => f.id).join(', ')}.`,
+      });
+      return;
+    }
+
+    const dl = await downloadGcsObjectToTempFile(cls.relativeKey, FORMAT_BY_ID[storedFormat]?.primaryExt || '.bin');
+    try {
+      const converted = await convertBackupForExport(
+        dl.filePath,
+        storedFormat,
+        targetSpec.id as ExportFormatId,
+        `${safeStem}${FORMAT_BY_ID[storedFormat]?.primaryExt || ''}`
+      );
+      dl.cleanup();
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', converted.mimeType);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeStem}${converted.ext}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-TM-Archive-Format', targetSpec.id);
+      let cleaned = false;
+      const cleanupOnce = () => {
+        if (cleaned) return;
+        cleaned = true;
+        converted.cleanup();
+      };
+      const rs = fs.createReadStream(converted.outputPath);
+      rs.on('close', cleanupOnce);
+      rs.on('error', () => {
+        cleanupOnce();
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', cleanupOnce);
+      rs.pipe(res);
+    } catch (err) {
+      dl.cleanup();
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to convert GCS backup to requested export format.',
+      });
+    }
+    return;
+  }
+
+  const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
+  const info = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: false });
   if (!filePath || !info.fileExists || info.state !== 'available') {
     res.status(info.state === 'size_mismatch' ? 409 : 404).json({
       error: info.restoreBlockReason || 'Backup file could not be located in control-plane storage.',
@@ -1251,11 +1555,6 @@ backupsRouter.get('/servers/:id/backups/:backupId/download', requireAuth, async 
     });
     return;
   }
-
-  const storedFormatSpec = getFormatSpec(bk.archiveFormat);
-  const storedFormat = (storedFormatSpec?.id || 'zip') as ArchiveFormatId;
-  const reqFormatRaw = String(req.query['format'] || 'original').toLowerCase().trim();
-  const safeStem = sanitizeBackupDownloadName(bk.name, `backup-${bk.id}`);
 
   // Fast direct stream when downloading original format
   if (!reqFormatRaw || reqFormatRaw === 'original' || reqFormatRaw === storedFormat) {
@@ -1287,9 +1586,19 @@ backupsRouter.get('/servers/:id/backups/:backupId/download', requireAuth, async 
     res.setHeader('Content-Disposition', `attachment; filename="${safeStem}${converted.ext}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-TM-Archive-Format', targetSpec.id);
+    let cleaned = false;
+    const cleanupOnce = () => {
+      if (cleaned) return;
+      cleaned = true;
+      converted.cleanup();
+    };
     const rs = fs.createReadStream(converted.outputPath);
-    rs.on('close', () => converted.cleanup());
-    rs.on('error', () => converted.cleanup());
+    rs.on('close', cleanupOnce);
+    rs.on('error', () => {
+      cleanupOnce();
+      if (!res.headersSent) res.status(500).end();
+    });
+    res.on('close', cleanupOnce);
     rs.pipe(res);
   } catch (err) {
     res.status(400).json({
@@ -1348,12 +1657,21 @@ backupsRouter.delete('/servers/:id/backups/:backupId', requireAuth, async (req: 
     res.status(404).json({ error: 'Backup not found.' });
     return;
   }
-  const localPath = resolveSafeBackupFile(srv.id, deleted.storagePath);
-  if (localPath && fs.existsSync(localPath)) {
+  const deletedCls = classifyBackupStoragePath(srv.id, deleted.storagePath);
+  if (deletedCls.location === 'gcs' && deletedCls.relativeKey) {
     try {
-      fs.unlinkSync(localPath);
+      await deleteGcsObjectSafe(deletedCls.relativeKey);
     } catch {
-      // Best-effort cleanup
+      // Best-effort GCS cleanup on explicit delete
+    }
+  } else {
+    const localPath = resolveSafeBackupFile(srv.id, deleted.storagePath);
+    if (localPath && fs.existsSync(localPath)) {
+      try {
+        fs.unlinkSync(localPath);
+      } catch {
+        // Best-effort cleanup
+      }
     }
   }
   await recordAuditLog({
@@ -1389,7 +1707,7 @@ backupsRouter.get('/servers/:id/backups/:backupId/restore-preflight', requireAut
 
   const storageRoot = getStoragePaths().root;
   const [storageInfo, restoreCtx] = await Promise.all([
-    Promise.resolve(inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true })),
+    resolveBackupStorageInfoAsync(bk, storageRoot, { computeChecksum: true }),
     getServerRestoreContext(srv),
   ]);
 
@@ -1414,7 +1732,10 @@ backupsRouter.get('/servers/:id/backups/:backupId/restore-preflight', requireAut
   if (storageInfo.location === 'control_plane' && storageInfo.state === 'available') {
     const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
     if (filePath) {
-      const val = await validateArchiveFile(filePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
+      const val = await validateArchiveFile(filePath, {
+        originalFilename: `${bk.name}.${bk.archiveFormat}`,
+        skipIntegrityTest: true,
+      });
       if (!val.valid || !val.format) {
         archiveValidationError = val.error || 'Archive failed entry safety or integrity verification.';
       } else {
@@ -1431,6 +1752,10 @@ backupsRouter.get('/servers/:id/backups/:backupId/restore-preflight', requireAut
         };
       }
     }
+  } else if (storageInfo.location === 'gcs' && storageInfo.state === 'available') {
+    // GCS object exact size + streaming SHA-256 already passed above without writing to /tmp.
+    // Full entry safety validation also executes in restore-archive before delivery/conversion.
+    archiveValidationError = null;
   }
 
   const eligibility = evaluateBackupRestoreEligibility({
@@ -1486,8 +1811,10 @@ backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async 
   }
 
   const storageRoot = getStoragePaths().root;
-  const storageInfo = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
-  const restoreCtx = await getServerRestoreContext(srv);
+  const [storageInfo, restoreCtx] = await Promise.all([
+    resolveBackupStorageInfoAsync(bk, storageRoot, { computeChecksum: true }),
+    getServerRestoreContext(srv),
+  ]);
 
   let archiveValidationError: string | null | undefined = undefined;
   if (storageInfo.location === 'control_plane' && storageInfo.state === 'available') {
@@ -1495,11 +1822,16 @@ backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async 
     if (!filePath) {
       archiveValidationError = 'Backup path failed directory confinement check.';
     } else {
-      const val = await validateArchiveFile(filePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
+      const val = await validateArchiveFile(filePath, {
+        originalFilename: `${bk.name}.${bk.archiveFormat}`,
+        skipIntegrityTest: true,
+      });
       archiveValidationError = val.valid && val.format
         ? null
         : val.error || 'Archive failed entry safety or integrity verification.';
     }
+  } else if (storageInfo.location === 'gcs' && storageInfo.state === 'available') {
+    archiveValidationError = null;
   }
 
   const eligibility = evaluateBackupRestoreEligibility({

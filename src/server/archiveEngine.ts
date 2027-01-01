@@ -44,6 +44,8 @@ export interface ArchiveValidationOptions {
   maxEntries?: number;
   maxUncompressedBytes?: number;
   maxRatio?: number;
+  /** Skip redundant full decompression CRC test (`7z t -y`) when caller already verified or immediately extracts (`7z x -y`). Safety listing, traversal, symlink, and bomb checks ALWAYS run. */
+  skipIntegrityTest?: boolean;
 }
 
 export interface ArchiveValidationResult {
@@ -999,10 +1001,12 @@ export async function validateArchiveFile(
 
     if (baseFormat === 'zip') {
       const zipInfo = inspectZipFileSync(filePath, compressedBytes, limits);
-      // Verify actual CRC integrity using 7z-wasm `t` (streams without extracting to disk)
-      const testRes = await runSevenZipOnFile(filePath, (p) => ['t', '-y', p]);
-      if (testRes.exitCode !== 0) {
-        throw new Error(testRes.stderr.trim() || 'ZIP CRC/integrity verification failed (archive is corrupt or password-protected).');
+      if (!options?.skipIntegrityTest) {
+        // Verify actual CRC integrity using 7z-wasm `t` (streams without extracting to disk)
+        const testRes = await runSevenZipOnFile(filePath, (p) => ['t', '-y', p]);
+        if (testRes.exitCode !== 0) {
+          throw new Error(testRes.stderr.trim() || 'ZIP CRC/integrity verification failed (archive is corrupt or password-protected).');
+        }
       }
       entryCount = zipInfo.entryCount;
       totalUncompressedBytes = zipInfo.totalUncompressedBytes;
@@ -1086,9 +1090,11 @@ export async function validateArchiveFile(
         const norm = normalizeArchiveEntryPath(item.path);
         if (norm) entryNames.push(norm);
       }
-      const testRes = await runSevenZipOnFile(filePath, (p) => ['t', '-y', p]);
-      if (testRes.exitCode !== 0) {
-        throw new Error(testRes.stderr.trim() || '7Z integrity check failed (archive is corrupt or encrypted).');
+      if (!options?.skipIntegrityTest) {
+        const testRes = await runSevenZipOnFile(filePath, (p) => ['t', '-y', p]);
+        if (testRes.exitCode !== 0) {
+          throw new Error(testRes.stderr.trim() || '7Z integrity check failed (archive is corrupt or encrypted).');
+        }
       }
       entryCount = entryNames.length;
     } else if (baseFormat === 'rar') {
@@ -1132,16 +1138,19 @@ export async function extractArchiveSafelyToDir(
   filePath: string,
   format: ArchiveFormatId,
   destDir: string,
-  options?: ArchiveValidationOptions
+  options?: ArchiveValidationOptions & { skipValidation?: boolean }
 ): Promise<{ extractedCount: number }> {
   const limits = getSafetyLimits(options);
   const compressedBytes = fs.lstatSync(filePath).size;
   fs.mkdirSync(destDir, { recursive: true, mode: 0o770 });
 
   if (format === 'zip' || format === '7z') {
-    // Pre-validate strictly before letting 7z-wasm extract
-    const check = await validateArchiveFile(filePath, options);
-    if (!check.valid) throw new Error(check.error || 'Archive validation failed before extraction.');
+    // Pre-validate structure/paths/symlinks/ratios strictly before letting 7z-wasm extract;
+    // skip the redundant full `7z t -y` pass because `7z x -y` below verifies every CRC during extraction.
+    if (!options?.skipValidation) {
+      const check = await validateArchiveFile(filePath, { ...options, skipIntegrityTest: true });
+      if (!check.valid) throw new Error(check.error || 'Archive validation failed before extraction.');
+    }
 
     const absDest = path.resolve(destDir);
     const absFile = path.resolve(filePath);
@@ -1317,7 +1326,8 @@ export async function convertBackupForExport(
   sourceFilePath: string,
   sourceFormat: ArchiveFormatId,
   targetFormat: ExportFormatId,
-  originalFilename?: string
+  originalFilename?: string,
+  options?: { skipValidation?: boolean }
 ): Promise<{ outputPath: string; mimeType: string; ext: string; cleanup: () => void }> {
   const targetSpec = FORMAT_BY_ID[targetFormat];
   if (!targetSpec || !targetSpec.canExport) {
@@ -1336,7 +1346,10 @@ export async function convertBackupForExport(
   };
 
   try {
-    await extractArchiveSafelyToDir(sourceFilePath, sourceFormat, extractDir, { originalFilename });
+    await extractArchiveSafelyToDir(sourceFilePath, sourceFormat, extractDir, {
+      originalFilename,
+      skipValidation: Boolean(options?.skipValidation),
+    });
 
     if (targetFormat === 'tar') {
       const ws = fs.createWriteStream(outFile, { mode: 0o600 });
@@ -1388,6 +1401,14 @@ export async function convertBackupForExport(
       if (exitCode !== 0 || !fs.existsSync(outFile)) {
         throw new Error(stderr.trim() || `Failed to create ${targetFormat.toUpperCase()} export archive.`);
       }
+    }
+
+    // Free uncompressed extracted tree immediately before caller hashes/streams outFile
+    // (halves peak RAM-backed /tmp usage on Cloud Run for large Minecraft archives).
+    try {
+      fs.rmSync(extractDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort early cleanup; full tmpWork cleanup still runs on stream close
     }
 
     return {

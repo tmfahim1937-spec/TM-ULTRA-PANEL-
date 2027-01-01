@@ -43,12 +43,21 @@ import {
 import { getRequiredJavaVersion } from '../../utils/minecraft.ts';
 import { FORMAT_BY_ID, getFormatSpec, type ArchiveFormatId } from '../../utils/archiveFormats.ts';
 import {
+  classifyBackupStoragePath,
   getBackupStorageRoot,
-  inspectControlPlaneBackupOnDisk,
+  inspectControlPlaneBackupOnDiskAsync,
+  inspectGcsBackupObject,
   isValidSha256Hex,
   resolveSafeControlPlaneBackupFile,
 } from '../../utils/backupStorage.ts';
 import { convertBackupForExport, sha256File, validateArchiveFile } from '../archiveEngine.ts';
+import {
+  createGcsReadStream,
+  downloadGcsObjectToTempFile,
+  getGcsStorageConfig,
+  statGcsObject,
+  verifyGcsObjectStreamIntegrity,
+} from '../gcsStorage.ts';
 
 export const infraRouter = express.Router();
 
@@ -57,6 +66,7 @@ const heartbeatRateLimiter = new SlidingWindowRateLimiter({ maxRequests: 12, win
 const consoleRateLimiter = new SlidingWindowRateLimiter({ maxRequests: 60, windowMs: 1000 });
 const lastSnapshotPruneAtByNode = new Map<number, number>();
 const SNAPSHOT_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+const activeRestoreConversions = new Set<string>();
 
 function getClientIp(req: express.Request): string {
   return String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
@@ -1563,17 +1573,189 @@ infraRouter.get('/agent/operations/:id/restore-archive', requireAgentAuth, async
     return;
   }
 
+  const expectedChecksum = typeof payload['expectedChecksum'] === 'string' ? payload['expectedChecksum'].trim().toLowerCase() : '';
+  const expectedSize = Number(payload['expectedSizeBytes'] || 0);
+  const requestedDeliveryFormat = String(payload['archiveFormat'] || bk.archiveFormat || '').toLowerCase();
+  const likelyNeedsConversion =
+    Boolean(payload['requiresConversion']) ||
+    (Boolean(bk.archiveFormat) && requestedDeliveryFormat !== String(bk.archiveFormat).toLowerCase());
+
+  const cls = classifyBackupStoragePath(op.serverId, bk.storagePath);
+
+  // Google Cloud Storage persistent archive delivery (streams native formats directly with ZERO /tmp usage!)
+  if (cls.location === 'gcs' && cls.relativeKey) {
+    const gcsCfg = getGcsStorageConfig();
+    if (!gcsCfg.configured || gcsCfg.configError) {
+      res.status(503).json({ error: gcsCfg.configError || 'Google Cloud Storage is not configured (set GCS_BACKUP_BUCKET).' });
+      return;
+    }
+
+    const stat = await statGcsObject(cls.relativeKey);
+    if (!stat.exists || stat.error) {
+      const info = inspectGcsBackupObject(bk, stat, { gcsConfigured: true });
+      console.warn(
+        `[restore-archive] op=${opId} backup=${bk.id} server=${op.serverId} gcs unavailable: error=${stat.error || 'missing'}`
+      );
+      res.status(stat.error ? 503 : 404).json({
+        error: info.restoreBlockReason || 'Backup object could not be located in Google Cloud Storage.',
+      });
+      return;
+    }
+
+    const lockKey = `${opId}:${bk.id}`;
+    if (activeRestoreConversions.has(lockKey)) {
+      res.setHeader('Retry-After', '10');
+      res.status(503).json({
+        error: `Restore archive for operation #${opId} is already being prepared. Retry in a few seconds.`,
+      });
+      return;
+    }
+    activeRestoreConversions.add(lockKey);
+    let lockReleased = false;
+    const releaseLock = () => {
+      if (lockReleased) return;
+      lockReleased = true;
+      activeRestoreConversions.delete(lockKey);
+    };
+
+    try {
+      // Native formats (zip, tar, tar.gz, tar.zst): verify via stream (ZERO /tmp!) then pipe directly to agent
+      if (!likelyNeedsConversion) {
+        const verified = await verifyGcsObjectStreamIntegrity(
+          cls.relativeKey,
+          expectedSize > 0 ? expectedSize : Number(bk.sizeBytes || 0),
+          expectedChecksum || bk.checksum
+        );
+        if (!verified.sizeMatches) {
+          releaseLock();
+          res.status(409).json({ error: 'GCS archive size no longer matches the queued restore size.' });
+          return;
+        }
+        if (verified.checksumMatches === false) {
+          releaseLock();
+          res.status(409).json({ error: 'GCS archive SHA-256 no longer matches the queued restore checksum.' });
+          return;
+        }
+        const spec = getFormatSpec(bk.archiveFormat) || FORMAT_BY_ID.zip;
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', spec.mimeType);
+        res.setHeader('Content-Length', String(verified.sizeBytes));
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-TM-Archive-Format', spec.id);
+        res.setHeader('X-TM-Archive-Size', String(verified.sizeBytes));
+        res.setHeader('X-TM-Archive-SHA256', verified.sha256);
+        const rs = createGcsReadStream(cls.relativeKey);
+        rs.on('close', releaseLock);
+        rs.on('error', () => {
+          releaseLock();
+          if (!res.headersSent) res.status(503).json({ error: 'Failed to stream backup from Google Cloud Storage.' });
+          else res.end();
+        });
+        res.on('close', releaseLock);
+        rs.pipe(res);
+        return;
+      }
+
+      // Convertible formats (e.g. 7z -> tar.gz): download to private temp file, validate once, convert, drop source & extractDir ASAP
+      const ext = FORMAT_BY_ID[bk.archiveFormat as ArchiveFormatId]?.primaryExt || '.bin';
+      const dl = await downloadGcsObjectToTempFile(cls.relativeKey, ext);
+      try {
+        if (expectedSize > 0 && dl.sizeBytes !== expectedSize) {
+          res.status(409).json({ error: 'GCS archive size no longer matches the queued restore size.' });
+          dl.cleanup();
+          releaseLock();
+          return;
+        }
+        if (expectedChecksum && isValidSha256Hex(expectedChecksum) && dl.sha256 !== expectedChecksum) {
+          res.status(409).json({ error: 'GCS archive SHA-256 no longer matches the queued restore checksum.' });
+          dl.cleanup();
+          releaseLock();
+          return;
+        }
+        const validation = await validateArchiveFile(dl.filePath, {
+          originalFilename: `${bk.name}.${bk.archiveFormat}`,
+          skipIntegrityTest: true,
+        });
+        if (!validation.valid || !validation.format) {
+          res.status(409).json({ error: validation.error || 'Archive failed safety validation before delivery.' });
+          dl.cleanup();
+          releaseLock();
+          return;
+        }
+        const sourceFormat = validation.format as ArchiveFormatId;
+        const converted = await convertBackupForExport(
+          dl.filePath,
+          sourceFormat,
+          'tar.gz',
+          `${bk.name}${FORMAT_BY_ID[sourceFormat]?.primaryExt || ''}`,
+          { skipValidation: true }
+        );
+        // Delete downloaded source archive immediately after conversion completes to minimize /tmp usage
+        dl.cleanup();
+
+        let cleaned = false;
+        const cleanupOnce = () => {
+          if (cleaned) return;
+          cleaned = true;
+          converted.cleanup();
+          releaseLock();
+        };
+        try {
+          const outStat = fs.lstatSync(converted.outputPath);
+          const deliverySha = await sha256File(converted.outputPath);
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Content-Type', converted.mimeType);
+          res.setHeader('Content-Length', String(outStat.size));
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('X-TM-Archive-Format', 'tar.gz');
+          res.setHeader('X-TM-Archive-Size', String(outStat.size));
+          res.setHeader('X-TM-Archive-SHA256', deliverySha);
+          res.setHeader('X-TM-Converted-From', sourceFormat);
+          const rs = fs.createReadStream(converted.outputPath);
+          rs.on('close', cleanupOnce);
+          rs.on('error', () => {
+            cleanupOnce();
+            if (!res.headersSent) res.status(500).end();
+          });
+          res.on('close', cleanupOnce);
+          rs.pipe(res);
+        } catch (err) {
+          cleanupOnce();
+          throw err;
+        }
+      } catch (err) {
+        dl.cleanup();
+        throw err;
+      }
+      return;
+    } catch (err) {
+      releaseLock();
+      const errno = (err as NodeJS.ErrnoException)?.code;
+      console.error(
+        `[restore-archive] op=${opId} backup=${bk.id} server=${op.serverId} gcs failed: code=${errno || 'ERR'} msg=${err instanceof Error ? err.message : String(err)}`
+      );
+      if (!res.headersSent) {
+        res.status(errno === 'ENOSPC' ? 507 : errno === 'ENOMEM' ? 503 : 503).json({
+          error: err instanceof Error ? err.message : 'Failed to prepare GCS backup archive for delivery.',
+        });
+      }
+      return;
+    }
+  }
+
   const storageRoot = getBackupStorageRoot();
-  const storageInfo = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
+  const storageInfo = await inspectControlPlaneBackupOnDiskAsync(bk, storageRoot, { computeChecksum: true });
   const sourcePath = resolveSafeControlPlaneBackupFile(op.serverId, bk.storagePath, storageRoot);
   if (!sourcePath || storageInfo.state !== 'available' || !storageInfo.fileExists) {
+    console.warn(
+      `[restore-archive] op=${opId} backup=${bk.id} server=${op.serverId} unavailable: state=${storageInfo.state} storageRoot=${storageRoot} path=${bk.storagePath}`
+    );
     res.status(storageInfo.state === 'missing' ? 404 : 409).json({
       error: storageInfo.restoreBlockReason || 'Backup archive is unavailable or failed integrity verification.',
     });
     return;
   }
 
-  const expectedChecksum = typeof payload['expectedChecksum'] === 'string' ? payload['expectedChecksum'].trim().toLowerCase() : '';
   if (expectedChecksum && isValidSha256Hex(expectedChecksum)) {
     const actualSourceSha = (storageInfo.actualChecksum || '').trim().toLowerCase();
     if (!actualSourceSha || actualSourceSha !== expectedChecksum) {
@@ -1581,35 +1763,58 @@ infraRouter.get('/agent/operations/:id/restore-archive', requireAgentAuth, async
       return;
     }
   }
-  const expectedSize = Number(payload['expectedSizeBytes'] || 0);
   if (Number.isInteger(expectedSize) && expectedSize > 0 && storageInfo.actualSizeBytes !== expectedSize) {
     res.status(409).json({ error: 'Backup archive size no longer matches the queued restore size.' });
     return;
   }
 
-  const validation = await validateArchiveFile(sourcePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
-  if (!validation.valid || !validation.format) {
-    res.status(409).json({ error: validation.error || 'Archive failed safety validation before delivery.' });
+  const lockKey = `${opId}:${bk.id}`;
+  if (activeRestoreConversions.has(lockKey)) {
+    res.setHeader('Retry-After', '10');
+    res.status(503).json({
+      error: `Restore archive for operation #${opId} is already being prepared. Retry in a few seconds.`,
+    });
     return;
   }
-
-  const sourceFormat = validation.format as ArchiveFormatId;
-  const requestedDeliveryFormat = String(payload['archiveFormat'] || sourceFormat).toLowerCase();
-  const needsConversion = requestedDeliveryFormat !== sourceFormat || Boolean(payload['requiresConversion']);
+  activeRestoreConversions.add(lockKey);
+  let lockReleased = false;
+  const releaseLock = () => {
+    if (lockReleased) return;
+    lockReleased = true;
+    activeRestoreConversions.delete(lockKey);
+  };
 
   try {
+    // Run ONE safety check (paths, symlinks, compression ratios, max entries/uncompressed size).
+    // When conversion immediately extracts the archive (e.g. 7Z -> TAR.GZ), skip the redundant
+    // `7z t -y` full decompression pass because `7z x -y` verifies every CRC during extraction.
+    const validation = await validateArchiveFile(sourcePath, {
+      originalFilename: `${bk.name}.${bk.archiveFormat}`,
+      skipIntegrityTest: likelyNeedsConversion,
+    });
+    if (!validation.valid || !validation.format) {
+      res.status(409).json({ error: validation.error || 'Archive failed safety validation before delivery.' });
+      releaseLock();
+      return;
+    }
+
+    const sourceFormat = validation.format as ArchiveFormatId;
+    const needsConversion = requestedDeliveryFormat !== sourceFormat || Boolean(payload['requiresConversion']);
+
     if (needsConversion) {
       const converted = await convertBackupForExport(
         sourcePath,
         sourceFormat,
         'tar.gz',
-        `${bk.name}${FORMAT_BY_ID[sourceFormat]?.primaryExt || ''}`
+        `${bk.name}${FORMAT_BY_ID[sourceFormat]?.primaryExt || ''}`,
+        { skipValidation: true }
       );
       let cleaned = false;
       const cleanupOnce = () => {
         if (cleaned) return;
         cleaned = true;
         converted.cleanup();
+        releaseLock();
       };
       try {
         const outStat = fs.lstatSync(converted.outputPath);
@@ -1647,12 +1852,36 @@ infraRouter.get('/agent/operations/:id/restore-archive', requireAgentAuth, async
     res.setHeader('X-TM-Archive-Format', spec.id);
     res.setHeader('X-TM-Archive-Size', String(outStat.size));
     res.setHeader('X-TM-Archive-SHA256', deliverySha);
-    fs.createReadStream(sourcePath).pipe(res);
+    const rs = fs.createReadStream(sourcePath);
+    rs.on('close', releaseLock);
+    rs.on('error', () => {
+      releaseLock();
+      if (!res.headersSent) res.status(500).end();
+    });
+    res.on('close', releaseLock);
+    rs.pipe(res);
   } catch (err) {
+    releaseLock();
+    const errno = (err as NodeJS.ErrnoException)?.code;
+    console.error(
+      `[restore-archive] op=${opId} backup=${bk.id} server=${op.serverId} failed: code=${errno || 'ERR'} msg=${err instanceof Error ? err.message : String(err)}`
+    );
     if (!res.headersSent) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to prepare backup archive for delivery.',
-      });
+      if (errno === 'ENOENT') {
+        res.status(404).json({ error: 'Backup archive vanished from control-plane storage during restore preparation.' });
+      } else if (errno === 'ENOSPC') {
+        res.status(507).json({
+          error: 'Insufficient temporary disk space on the control plane to convert this archive. Use Export TAR.GZ or increase container memory/disk.',
+        });
+      } else if (errno === 'ENOMEM') {
+        res.status(503).json({
+          error: 'Control plane ran out of memory while converting this archive for restore. Increase container RAM or restore a TAR.GZ/ZIP backup.',
+        });
+      } else {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to prepare backup archive for delivery.',
+        });
+      }
     }
   }
 });

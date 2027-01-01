@@ -131,8 +131,19 @@ describe('End-to-end 7Z Backup Restore Workflow', () => {
       });
       assert.equal(eligible.eligible, true);
 
-      // 5. Convert 7Z -> TAR.GZ on control plane and deliver to TM Node Agent v1.1.6
-      const converted = await convertBackupForExport(storedPath, '7z', 'tar.gz', 'New Folder.7z');
+      // 5. Fast single-pass safety check + convert 7Z -> TAR.GZ (matching /api/agent/operations/:id/restore-archive)
+      const fastVal = await validateArchiveFile(storedPath, {
+        originalFilename: 'New Folder.7z',
+        skipIntegrityTest: true,
+      });
+      assert.equal(fastVal.valid, true, fastVal.error);
+      assert.equal(fastVal.format, '7z');
+
+      const converted = await convertBackupForExport(storedPath, '7z', 'tar.gz', 'New Folder.7z', {
+        skipValidation: true,
+      });
+      // Early cleanup must already have removed uncompressed content/ before streaming export.tar.gz
+      assert.equal(fs.existsSync(path.join(path.dirname(converted.outputPath), 'content')), false);
       try {
         const tarGzBuf = fs.readFileSync(converted.outputPath);
         const tarGzSha = await sha256File(converted.outputPath);
