@@ -114,8 +114,18 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [storageUsageBytes, setStorageUsageBytes] = useState(0);
   const [s3Configured, setS3Configured] = useState(false);
+  const [persistentStorageConfigured, setPersistentStorageConfigured] = useState(false);
   const [retentionDays, setRetentionDays] = useState(14);
   const [loading, setLoading] = useState(true);
+  const [verifyingId, setVerifyingId] = useState<number | null>(null);
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileSummary, setReconcileSummary] = useState<{
+    storageDirExists: boolean;
+    totalRecords: number;
+    relinkedCount: number;
+    missingCount: number;
+    orphanCount: number;
+  } | null>(null);
 
   const [maxUploadBytes, setMaxUploadBytes] = useState(DEFAULT_MAX_BACKUP_UPLOAD_BYTES);
   const [chunkSizeBytes, setChunkSizeBytes] = useState(DEFAULT_BACKUP_CHUNK_BYTES);
@@ -195,6 +205,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         backups: BackupRecord[];
         storageUsageBytes: number;
         s3Configured: boolean;
+        persistentStorageConfigured?: boolean;
         retentionDays: number;
         maxUploadBytes?: number;
         chunkSizeBytes?: number;
@@ -202,6 +213,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
       setBackups(data.backups || []);
       setStorageUsageBytes(data.storageUsageBytes || 0);
       setS3Configured(Boolean(data.s3Configured));
+      setPersistentStorageConfigured(Boolean(data.persistentStorageConfigured));
       setRetentionDays(data.retentionDays || 14);
       if (data.maxUploadBytes && data.maxUploadBytes > 0) setMaxUploadBytes(data.maxUploadBytes);
       if (data.chunkSizeBytes && data.chunkSizeBytes > 0) setChunkSizeBytes(data.chunkSizeBytes);
@@ -518,6 +530,63 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     }
   };
 
+  const handleVerify = async (bk: BackupRecord) => {
+    setVerifyingId(bk.id);
+    try {
+      const res = await apiFetch<{ ok: boolean; message?: string; error?: string; storageInfo?: BackupRecord['storageInfo'] }>(
+        `/api/servers/${serverId}/backups/${bk.id}/verify`,
+        { method: 'POST' }
+      );
+      await loadBackups();
+      notify(
+        res.ok ? 'Backup verified' : 'Verification warning',
+        res.message || res.error || (res.storageInfo?.state === 'available' ? 'Size and SHA-256 verified on disk.' : 'Check storage details.'),
+        res.ok ? 'success' : 'warning'
+      );
+    } catch (err) {
+      await loadBackups();
+      notify('Verification failed', err instanceof Error ? err.message : 'Archive check failed.', 'error');
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const handleReconcile = async (relinkMatching = false) => {
+    setReconciling(true);
+    try {
+      const res = await apiFetch<{
+        storageDirExists: boolean;
+        totalRecords: number;
+        relinkedCount: number;
+        orphanedFiles: Array<{ filename: string; storagePath: string; sizeBytes: number; checksum: string }>;
+        results: Array<{ state: string }>;
+      }>(`/api/servers/${serverId}/backups/reconcile`, {
+        method: 'POST',
+        body: JSON.stringify({ relinkMatching }),
+      });
+      const missingCount = res.results.filter(
+        (r) => r.state === 'missing' || r.state === 'invalid_path' || r.state === 'symlink_blocked'
+      ).length;
+      setReconcileSummary({
+        storageDirExists: res.storageDirExists,
+        totalRecords: res.totalRecords,
+        relinkedCount: res.relinkedCount,
+        missingCount,
+        orphanCount: res.orphanedFiles.length,
+      });
+      await loadBackups();
+      notify(
+        'Storage reconciled',
+        `${res.totalRecords} record(s) checked · ${missingCount} missing · ${res.relinkedCount} relinked · ${res.orphanedFiles.length} unlinked file(s).`,
+        missingCount > 0 ? 'warning' : 'success'
+      );
+    } catch (err) {
+      notify('Reconcile failed', err instanceof Error ? err.message : 'Error', 'error');
+    } finally {
+      setReconciling(false);
+    }
+  };
+
   const handleRenameSave = async (backupId: number) => {
     if (!editName.trim()) return;
     try {
@@ -609,6 +678,36 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         </div>
       </div>
 
+      {!s3Configured && !persistentStorageConfigured && (
+        <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+          <p className="text-[11px] leading-relaxed">
+            Control-plane imports use default local storage (<span className="font-mono">data/backups</span>). Set{' '}
+            <span className="font-mono">BACKUP_STORAGE_DIR</span> to a persistent mounted volume (or configure S3) so imported archives survive restarts and redeploys. VPS snapshots remain safely on the node.
+          </p>
+        </div>
+      )}
+
+      {reconcileSummary && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-900 dark:text-sky-200">
+          <span>
+            Storage check: <strong>{reconcileSummary.totalRecords}</strong> record(s) ·{' '}
+            <strong>{reconcileSummary.missingCount}</strong> missing ·{' '}
+            <strong>{reconcileSummary.relinkedCount}</strong> relinked ·{' '}
+            <strong>{reconcileSummary.orphanCount}</strong> unlinked file(s)
+            {!reconcileSummary.storageDirExists ? ' (control-plane backup folder does not exist yet)' : ''}. No records or files were deleted.
+          </span>
+          <button
+            type="button"
+            onClick={() => setReconcileSummary(null)}
+            aria-label="Dismiss reconcile summary"
+            className="rounded p-0.5 hover:bg-sky-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Create Remote Backup + Universal Chunked Import */}
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-5">
         <form
@@ -620,14 +719,27 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
               <h4 className="text-xs font-semibold text-slate-900 dark:text-white">Create Server Backup</h4>
               <p className="text-[11px] text-slate-500">Snapshot directly on the assigned TM Node Agent</p>
             </div>
-            <button
-              type="button"
-              onClick={() => void loadBackups()}
-              aria-label="Refresh backups"
-              className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-200/70 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/10"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={reconciling}
+                onClick={() => void handleReconcile(true)}
+                title="Verify storage & safely relink exact checksum matches without deleting anything"
+                aria-label="Reconcile backup storage"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[10px] font-medium text-slate-600 hover:bg-slate-200/70 disabled:opacity-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/10"
+              >
+                {reconciling ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />}
+                Reconcile
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadBackups()}
+                aria-label="Refresh backups"
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-200/70 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/10"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
           </div>
           <div className="space-y-2">
             <input
@@ -948,6 +1060,35 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                         <span className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] uppercase text-slate-500 dark:border-white/10 dark:bg-white/5 dark:text-slate-400">
                           {bk.sourceType || 'agent'}
                         </span>
+                        {bk.storageInfo && (
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase ${
+                              bk.storageInfo.state === 'missing' ||
+                              bk.storageInfo.state === 'size_mismatch' ||
+                              bk.storageInfo.state === 'checksum_mismatch' ||
+                              bk.storageInfo.state === 'invalid_path' ||
+                              bk.storageInfo.state === 'symlink_blocked'
+                                ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                : bk.storageInfo.location === 'vps_volume' || bk.storageInfo.location === 'vps_agent_store'
+                                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                            }`}
+                          >
+                            {bk.storageInfo.state === 'missing'
+                              ? 'File Missing'
+                              : bk.storageInfo.state === 'size_mismatch'
+                                ? 'Size Mismatch'
+                                : bk.storageInfo.state === 'checksum_mismatch'
+                                  ? 'Checksum Mismatch'
+                                  : bk.storageInfo.location === 'vps_volume'
+                                    ? 'VPS Node'
+                                    : bk.storageInfo.location === 'vps_agent_store'
+                                      ? 'VPS Store'
+                                      : bk.storageInfo.location === 'control_plane'
+                                        ? 'Control Plane'
+                                        : 'Unlinked'}
+                          </span>
+                        )}
                         {bk.isAutomatic && (
                           <span className="rounded border border-violet-500/30 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium uppercase text-violet-700 dark:text-violet-300">
                             Auto Safety
@@ -992,6 +1133,11 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                           <strong className="text-slate-800 dark:text-slate-300">{bk.checksum.slice(0, 14)}…</strong>
                         </span>
                       )}
+                      {bk.storagePath && (
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {bk.storagePath}
+                        </span>
+                      )}
                     </div>
                     {bk.description && (
                       <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">{bk.description}</p>
@@ -999,9 +1145,27 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                     {bk.errorMessage && (
                       <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-300">{bk.errorMessage}</p>
                     )}
+                    {bk.storageInfo && bk.storageInfo.state !== 'available' && bk.storageInfo.state !== 'remote_unverified' && bk.storageInfo.restoreBlockReason && (
+                      <div className="mt-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
+                        <p className="font-medium">{bk.storageInfo.restoreBlockReason}</p>
+                        {bk.storageInfo.recoveryHint && (
+                          <p className="mt-0.5 text-[10px] opacity-90">{bk.storageInfo.recoveryHint}</p>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={verifyingId === bk.id}
+                      onClick={() => void handleVerify(bk)}
+                      aria-label={`Verify backup ${bk.name}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10"
+                    >
+                      {verifyingId === bk.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />}
+                      Verify
+                    </button>
                     {bk.sourceType === 'import' && (
                       <button
                         type="button"
@@ -1081,9 +1245,11 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                     </button>
                     <button
                       type="button"
+                      disabled={bk.storageInfo?.restorable === false}
+                      title={bk.storageInfo?.restorable === false ? bk.storageInfo.restoreBlockReason : 'Restore backup onto VPS node'}
                       onClick={() => setRestoreTarget(bk)}
                       aria-label={`Restore backup ${bk.name}`}
-                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 hover:bg-amber-500/20 dark:text-amber-200"
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-200"
                     >
                       <RotateCcw className="h-3 w-3" /> Restore
                     </button>

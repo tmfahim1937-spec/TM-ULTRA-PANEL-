@@ -26,13 +26,29 @@ import {
   type ArchiveFormatId,
   type ExportFormatId,
 } from '../../utils/archiveFormats.ts';
+import {
+  classifyBackupStoragePath,
+  getBackupStorageRoot,
+  inspectControlPlaneBackupOnDisk,
+  isValidSha256Hex,
+  persistBackupFileAtomically,
+  resolveSafeControlPlaneBackupFile,
+  scanServerBackupDirectory,
+} from '../../utils/backupStorage.ts';
 import { computeEffectiveNodeStatus, formatNodeStatusLabel } from '../../utils/controlPlane.ts';
 import { convertBackupForExport, sha256File, validateArchiveFile } from '../archiveEngine.ts';
 
 export const backupsRouter = express.Router();
 
-const BACKUP_STORAGE_ROOT = path.resolve(process.cwd(), 'data', 'backups');
-const UPLOAD_STAGING_ROOT = path.resolve(BACKUP_STORAGE_ROOT, '.uploads');
+function getStoragePaths() {
+  const root = getBackupStorageRoot();
+  return {
+    root,
+    stagingRoot: path.resolve(root, '.uploads'),
+    isCustomConfigured: Boolean((process.env['BACKUP_STORAGE_DIR'] || '').trim()),
+  };
+}
+
 const MAX_DIRECT_IMPORT_BYTES = 100 * 1024 * 1024; // 100 MB for legacy single-request import
 const UPLOAD_ID_RE = /^[a-f0-9]{32}$/;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
@@ -52,8 +68,9 @@ function getSafeServerBackupDir(serverId: number): string {
   if (!Number.isInteger(serverId) || serverId <= 0) {
     throw new Error('Invalid server ID for backup storage path.');
   }
-  const dir = path.resolve(BACKUP_STORAGE_ROOT, `srv-${serverId}`);
-  if (!dir.startsWith(BACKUP_STORAGE_ROOT + path.sep)) {
+  const { root } = getStoragePaths();
+  const dir = path.resolve(root, `srv-${serverId}`);
+  if (!dir.startsWith(root + path.sep)) {
     throw new Error('Backup storage path escaped root.');
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -61,22 +78,15 @@ function getSafeServerBackupDir(serverId: number): string {
 }
 
 function resolveSafeBackupFile(serverId: number, storagePath: string): string | null {
-  if (!storagePath || !storagePath.startsWith('local:')) return null;
-  const filename = storagePath.slice('local:'.length);
-  if (!/^backup-\d+-[a-f0-9]+\.(zip|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar|gz|bz2|xz|zst|7z|rar)$/.test(filename)) {
-    return null;
-  }
-  const dir = path.resolve(BACKUP_STORAGE_ROOT, `srv-${serverId}`);
-  const full = path.resolve(dir, filename);
-  if (!full.startsWith(dir + path.sep)) return null;
-  return full;
+  return resolveSafeControlPlaneBackupFile(serverId, storagePath, getStoragePaths().root);
 }
 
 function getSafeUploadDir(uploadId: string): string | null {
   if (!UPLOAD_ID_RE.test(uploadId)) return null;
-  fs.mkdirSync(UPLOAD_STAGING_ROOT, { recursive: true, mode: 0o700 });
-  const dir = path.resolve(UPLOAD_STAGING_ROOT, uploadId);
-  if (!dir.startsWith(UPLOAD_STAGING_ROOT + path.sep)) return null;
+  const { stagingRoot } = getStoragePaths();
+  fs.mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+  const dir = path.resolve(stagingRoot, uploadId);
+  if (!dir.startsWith(stagingRoot + path.sep)) return null;
   return dir;
 }
 
@@ -98,12 +108,13 @@ interface UploadSessionMeta {
 
 function cleanupExpiredUploadSessions() {
   try {
-    if (!fs.existsSync(UPLOAD_STAGING_ROOT)) return;
+    const { stagingRoot } = getStoragePaths();
+    if (!fs.existsSync(stagingRoot)) return;
     const now = Date.now();
-    for (const name of fs.readdirSync(UPLOAD_STAGING_ROOT)) {
+    for (const name of fs.readdirSync(stagingRoot)) {
       if (!UPLOAD_ID_RE.test(name)) continue;
-      const dir = path.resolve(UPLOAD_STAGING_ROOT, name);
-      if (!dir.startsWith(UPLOAD_STAGING_ROOT + path.sep)) continue;
+      const dir = path.resolve(stagingRoot, name);
+      if (!dir.startsWith(stagingRoot + path.sep)) continue;
       try {
         const st = fs.lstatSync(dir);
         if (st.isDirectory() && now - st.mtimeMs > STAGING_TTL_MS) {
@@ -174,14 +185,20 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     .from(backups)
     .where(eq(backups.serverId, srv.id))
     .orderBy(desc(backups.createdAt));
+  const { root: storageRoot, isCustomConfigured } = getStoragePaths();
+  const enrichedBackups = rows.map((b) => ({
+    ...b,
+    storageInfo: inspectControlPlaneBackupOnDisk(b, storageRoot, { computeChecksum: false }),
+  }));
   const storageUsageBytes = rows.reduce((sum, b) => sum + (b.sizeBytes || 0), 0);
   const [storageCfg] = await db.select().from(backupStorageConfigs).limit(1);
   const { maxUploadBytes, chunkSizeBytes } = getBackupUploadLimits();
 
   res.json({
-    backups: rows,
+    backups: enrichedBackups,
     storageUsageBytes,
     s3Configured: Boolean((process.env['S3_BUCKET'] || '').trim() && (process.env['S3_ACCESS_KEY_ID'] || '').trim()),
+    persistentStorageConfigured: isCustomConfigured,
     retentionDays: storageCfg?.retentionDays ?? 14,
     maxUploadBytes,
     chunkSizeBytes,
@@ -474,6 +491,7 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
         validation.extensionMismatch ? ' · format auto-detected from file header' : ''
       }`;
 
+    // Insert as pending first — NEVER mark verified until archive is fsynced & re-verified on final disk path
     const [row] = await db
       .insert(backups)
       .values({
@@ -485,8 +503,8 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
         checksum,
         archiveFormat: validation.format,
         sourceType: 'import',
-        progressPercent: 100,
-        status: 'verified',
+        progressPercent: 95,
+        status: 'pending',
       })
       .returning();
 
@@ -494,17 +512,36 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
     const filename = `backup-${row.id}-${checksum.slice(0, 12)}${formatSpec.primaryExt}`;
     const targetPath = path.resolve(serverDir, filename);
     if (!targetPath.startsWith(serverDir + path.sep)) {
-      await db.delete(backups).where(eq(backups.id, row.id));
+      await db
+        .update(backups)
+        .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid backup storage destination.' })
+        .where(eq(backups.id, row.id));
       res.status(400).json({ error: 'Invalid backup storage destination.' });
       return;
     }
 
-    fs.chmodSync(partPath, 0o600);
-    fs.renameSync(partPath, targetPath);
+    let persisted: { sizeBytes: number; checksum: string };
+    try {
+      persisted = persistBackupFileAtomically(partPath, targetPath, st.size, checksum);
+    } catch (persistErr) {
+      const msg = persistErr instanceof Error ? persistErr.message : 'Failed to store archive durably on disk.';
+      await db
+        .update(backups)
+        .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
+        .where(eq(backups.id, row.id));
+      throw persistErr;
+    }
 
     const [updated] = await db
       .update(backups)
-      .set({ storagePath: `local:${filename}` })
+      .set({
+        storagePath: `local:${filename}`,
+        sizeBytes: persisted.sizeBytes,
+        checksum: persisted.checksum,
+        progressPercent: 100,
+        status: 'verified',
+        errorMessage: '',
+      })
       .where(eq(backups.id, row.id))
       .returning();
 
@@ -662,8 +699,8 @@ backupsRouter.post(
           checksum,
           archiveFormat: validation.format,
           sourceType: 'import',
-          progressPercent: 100,
-          status: 'verified',
+          progressPercent: 95,
+          status: 'pending',
         })
         .returning();
 
@@ -671,16 +708,35 @@ backupsRouter.post(
       const filename = `backup-${row.id}-${checksum.slice(0, 12)}${formatSpec.primaryExt}`;
       const targetPath = path.resolve(serverDir, filename);
       if (!targetPath.startsWith(serverDir + path.sep)) {
-        await db.delete(backups).where(eq(backups.id, row.id));
+        await db
+          .update(backups)
+          .set({ status: 'failed', progressPercent: 0, errorMessage: 'Invalid backup storage destination.' })
+          .where(eq(backups.id, row.id));
         res.status(400).json({ error: 'Invalid backup storage destination.' });
         return;
       }
-      fs.copyFileSync(tmpFile, targetPath);
-      fs.chmodSync(targetPath, 0o600);
+      let persisted: { sizeBytes: number; checksum: string };
+      try {
+        persisted = persistBackupFileAtomically(tmpFile, targetPath, archiveBuffer.length, checksum);
+      } catch (persistErr) {
+        const msg = persistErr instanceof Error ? persistErr.message : 'Failed to store archive durably on disk.';
+        await db
+          .update(backups)
+          .set({ status: 'failed', progressPercent: 0, errorMessage: msg })
+          .where(eq(backups.id, row.id));
+        throw persistErr;
+      }
 
       const [updated] = await db
         .update(backups)
-        .set({ storagePath: `local:${filename}` })
+        .set({
+          storagePath: `local:${filename}`,
+          sizeBytes: persisted.sizeBytes,
+          checksum: persisted.checksum,
+          progressPercent: 100,
+          status: 'verified',
+          errorMessage: '',
+        })
         .where(eq(backups.id, row.id))
         .returning();
 
@@ -737,18 +793,167 @@ backupsRouter.get('/servers/:id/backups/:backupId/inspect', requireAuth, async (
     res.status(404).json({ error: 'Backup not found.' });
     return;
   }
+  const storageRoot = getStoragePaths().root;
+  const info = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
   const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
-  if (!filePath || !fs.existsSync(filePath)) {
-    res.status(404).json({
-      error:
-        bk.sourceType === 'agent'
-          ? `Backup is stored on remote VPS node (${bk.storagePath || 'agent volume'}). Inspection is available for control-plane archives.`
-          : 'Backup file could not be located in storage.',
+  if (info.location === 'vps_volume' || info.location === 'vps_agent_store') {
+    res.status(409).json({
+      error: `Backup #${bk.id} is stored on the remote VPS node (${bk.storagePath}). Remote content inspection is not available from the control plane, but TM Node Agent verifies existence, exact size, and SHA-256 before restoring.`,
+      code: 'REMOTE_VPS_ARCHIVE',
+      storageInfo: info,
+    });
+    return;
+  }
+  if (!filePath || !info.fileExists || info.state !== 'available') {
+    res.status(info.state === 'size_mismatch' || info.state === 'checksum_mismatch' ? 409 : 404).json({
+      error: info.restoreBlockReason || 'Backup file could not be located in storage.',
+      code: info.state === 'missing' ? 'ARCHIVE_MISSING_IN_STORAGE' : info.state.toUpperCase(),
+      recoveryHint: info.recoveryHint,
+      storageInfo: info,
     });
     return;
   }
   const validation = await validateArchiveFile(filePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
-  res.json({ backupId: bk.id, name: bk.name, validation });
+  res.json({ backupId: bk.id, name: bk.name, storageInfo: info, validation });
+});
+
+// 9b. Verify a backup record against disk (non-destructive; never deletes records or archives)
+backupsRouter.post('/servers/:id/backups/:backupId/verify', requireAuth, async (req: AuthRequest, res) => {
+  const serverId = parseInt(String(req.params['id']), 10);
+  const backupId = parseInt(String(req.params['backupId']), 10);
+  const srv = await requireBackupServerAccess(req, res, serverId);
+  if (!srv || !Number.isInteger(backupId)) {
+    if (srv) res.status(400).json({ error: 'Invalid backup ID.' });
+    return;
+  }
+  const [bk] = await db
+    .select()
+    .from(backups)
+    .where(and(eq(backups.id, backupId), eq(backups.serverId, srv.id)))
+    .limit(1);
+  if (!bk) {
+    res.status(404).json({ error: 'Backup not found.' });
+    return;
+  }
+
+  const info = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: true });
+  if (info.location === 'control_plane') {
+    if (info.state === 'available') {
+      const [updated] = await db
+        .update(backups)
+        .set({
+          status: 'verified',
+          errorMessage: '',
+          ...(info.actualSizeBytes ? { sizeBytes: info.actualSizeBytes } : {}),
+          ...(info.actualChecksum && !isValidSha256Hex(bk.checksum) ? { checksum: info.actualChecksum } : {}),
+        })
+        .where(and(eq(backups.id, bk.id), eq(backups.serverId, srv.id)))
+        .returning();
+      res.json({ ok: true, backup: { ...updated, storageInfo: info }, storageInfo: info });
+      return;
+    }
+    const [updated] = await db
+      .update(backups)
+      .set({
+        status: 'failed',
+        errorMessage: info.restoreBlockReason || 'Archive verification failed.',
+      })
+      .where(and(eq(backups.id, bk.id), eq(backups.serverId, srv.id)))
+      .returning();
+    res.status(409).json({ ok: false, error: info.restoreBlockReason, backup: { ...updated, storageInfo: info }, storageInfo: info });
+    return;
+  }
+
+  res.json({
+    ok: info.location === 'vps_volume' || info.location === 'vps_agent_store',
+    backup: { ...bk, storageInfo: info },
+    storageInfo: info,
+    message:
+      info.location === 'vps_volume' || info.location === 'vps_agent_store'
+        ? 'Path format is valid for the VPS node. Live existence, size, and SHA-256 checks run automatically on the TM Node Agent before restore.'
+        : info.restoreBlockReason,
+  });
+});
+
+// 9c. Non-destructive backup storage reconciliation (scans disk, reports missing/mismatched/orphan files, never deletes!)
+backupsRouter.post('/servers/:id/backups/reconcile', requireAuth, async (req: AuthRequest, res) => {
+  const serverId = parseInt(String(req.params['id']), 10);
+  const srv = await requireBackupServerAccess(req, res, serverId);
+  if (!srv) return;
+
+  const schema = z.object({ relinkMatching: z.boolean().default(false) });
+  const parsed = schema.safeParse(req.body || {});
+  const relinkMatching = parsed.success ? parsed.data.relinkMatching : false;
+
+  const storageRoot = getStoragePaths().root;
+  const rows = await db
+    .select()
+    .from(backups)
+    .where(eq(backups.serverId, srv.id))
+    .orderBy(desc(backups.createdAt));
+  const referencedPaths = new Set(rows.map((r) => String(r.storagePath || '').trim()).filter(Boolean));
+  const scan = scanServerBackupDirectory(srv.id, storageRoot, referencedPaths);
+
+  const report: Array<{
+    backupId: number;
+    name: string;
+    storagePath: string;
+    location: string;
+    state: string;
+    relinked?: boolean;
+    message?: string;
+  }> = [];
+  let relinkedCount = 0;
+
+  for (const bk of rows) {
+    const info = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
+    let relinked = false;
+    let message = info.restoreBlockReason || info.recoveryHint;
+
+    if (
+      relinkMatching &&
+      (info.state === 'missing' || info.state === 'invalid_path') &&
+      isValidSha256Hex(bk.checksum) &&
+      bk.sizeBytes > 0
+    ) {
+      const match = scan.unlinkedFiles.find(
+        (f) => f.sizeBytes === bk.sizeBytes && f.checksum.toLowerCase() === bk.checksum!.trim().toLowerCase()
+      );
+      if (match) {
+        await db
+          .update(backups)
+          .set({ storagePath: match.storagePath, status: 'verified', errorMessage: '' })
+          .where(and(eq(backups.id, bk.id), eq(backups.serverId, srv.id)));
+        relinked = true;
+        relinkedCount += 1;
+        message = `Relinked safely to ${match.storagePath} after exact size & SHA-256 match.`;
+      }
+    }
+
+    report.push({
+      backupId: bk.id,
+      name: bk.name,
+      storagePath: bk.storagePath || '',
+      location: info.location,
+      state: relinked ? 'available' : info.state,
+      ...(relinked ? { relinked: true } : {}),
+      ...(message ? { message } : {}),
+    });
+  }
+
+  res.json({
+    ok: true,
+    storageDirExists: scan.exists,
+    totalRecords: rows.length,
+    relinkedCount,
+    orphanedFiles: scan.unlinkedFiles.map((f) => ({
+      filename: f.filename,
+      storagePath: f.storagePath,
+      sizeBytes: f.sizeBytes,
+      checksum: f.checksum,
+    })),
+    results: report,
+  });
 });
 
 // 10. Download / Export backup in original format OR converted to ZIP, TAR.GZ, TAR.ZST, TAR.BZ2, TAR.XZ, TAR, 7Z
@@ -769,13 +974,23 @@ backupsRouter.get('/servers/:id/backups/:backupId/download', requireAuth, async 
     res.status(404).json({ error: 'Backup not found.' });
     return;
   }
+  const cls = classifyBackupStoragePath(srv.id, bk.storagePath);
   const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
-  if (!filePath || !fs.existsSync(filePath)) {
-    res.status(404).json({
-      error:
-        bk.sourceType === 'agent'
-          ? `This archive is stored on the remote VPS node (${bk.storagePath || 'agent volume'}). Download directly via SFTP or configure off-node S3 storage.`
-          : 'Backup file could not be located in control-plane storage.',
+  const info = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: false });
+  if (cls.location === 'vps_volume' || cls.location === 'vps_agent_store') {
+    res.status(409).json({
+      error: `This archive is stored on the remote VPS node (${bk.storagePath}). Download it directly from the VPS (SFTP/SSH) or configure off-node S3 storage.`,
+      code: 'REMOTE_VPS_ARCHIVE',
+      storageInfo: info,
+    });
+    return;
+  }
+  if (!filePath || !info.fileExists || info.state !== 'available') {
+    res.status(info.state === 'size_mismatch' ? 409 : 404).json({
+      error: info.restoreBlockReason || 'Backup file could not be located in control-plane storage.',
+      code: info.state === 'missing' ? 'ARCHIVE_MISSING_IN_STORAGE' : info.state.toUpperCase(),
+      recoveryHint: info.recoveryHint,
+      storageInfo: info,
     });
     return;
   }
@@ -939,6 +1154,29 @@ backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async 
     return;
   }
 
+  // Pre-flight storage, format, size & checksum verification BEFORE creating a pre-restore snapshot or queuing op
+  const storageInfo = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: true });
+  if (!storageInfo.restorable) {
+    const statusCode =
+      storageInfo.state === 'missing'
+        ? 404
+        : storageInfo.state === 'invalid_path' || storageInfo.state === 'symlink_blocked'
+          ? 400
+          : 409;
+    res.status(statusCode).json({
+      error: storageInfo.restoreBlockReason || 'Backup archive is not ready to restore.',
+      code:
+        storageInfo.state === 'missing'
+          ? 'ARCHIVE_MISSING_IN_STORAGE'
+          : storageInfo.location === 'control_plane'
+            ? 'CONTROL_PLANE_ARCHIVE_NOT_ON_VPS'
+            : storageInfo.state.toUpperCase(),
+      recoveryHint: storageInfo.recoveryHint,
+      storageInfo,
+    });
+    return;
+  }
+
   let preRestoreBackup: typeof backups.$inferSelect | null = null;
   if (parsed.data.createPreRestoreBackup) {
     const [inserted] = await db
@@ -971,6 +1209,8 @@ backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async 
         archivePath: bk.storagePath,
         archiveFormat: bk.archiveFormat,
         scope: bk.scope,
+        ...(bk.sizeBytes > 0 ? { expectedSizeBytes: bk.sizeBytes } : {}),
+        ...(isValidSha256Hex(bk.checksum) ? { expectedChecksum: bk.checksum.trim().toLowerCase() } : {}),
         createPreRestoreBackup: Boolean(preRestoreBackup),
         ...(preRestoreBackup ? { preRestoreBackupId: preRestoreBackup.id } : {}),
       },

@@ -235,6 +235,26 @@ export interface BackupRecord {
   status: string;
   isAutomatic: boolean;
   createdAt: string;
+  storageInfo?: {
+    location: 'control_plane' | 'vps_volume' | 'vps_agent_store' | 'empty' | 'invalid';
+    state:
+      | 'available'
+      | 'remote_unverified'
+      | 'missing'
+      | 'symlink_blocked'
+      | 'size_mismatch'
+      | 'checksum_mismatch'
+      | 'invalid_path';
+    fileExists: boolean | null;
+    isSymlink?: boolean;
+    actualSizeBytes?: number | null;
+    actualChecksum?: string | null;
+    sizeMatches?: boolean | null;
+    checksumMatches?: boolean | null;
+    restorable: boolean;
+    restoreBlockReason?: string;
+    recoveryHint?: string;
+  };
 }
 
 export interface DatabaseRecord {

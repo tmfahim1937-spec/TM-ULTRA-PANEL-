@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * TM Node Agent v1.1.1 (Hardened)
+ * TM Node Agent v1.1.5 (Hardened)
  * Lightweight independent Linux agent for Ubuntu 22.04 / 24.04.
  *
  * Security invariants:
@@ -30,7 +30,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
-export const AGENT_VERSION = '1.1.4';
+export const AGENT_VERSION = '1.1.5';
 export const AUTH_EXIT_CODE = 78; // EX_CONFIG — matches systemd RestartPreventExitStatus=78
 export const SERVER_UID = 1000;
 export const SERVER_GID = 1000;
@@ -52,9 +52,24 @@ const MAX_JAR_DOWNLOAD_BYTES = 256 * 1024 * 1024;
 const MAX_FILE_READ_TEXT_BYTES = 1_500_000;
 const MAX_FILE_READ_BINARY_BYTES = 1_400_000;
 const MAX_FILE_WRITE_BYTES = 10 * 1024 * 1024;
-const MAX_BACKUP_BYTES = 256 * 1024 * 1024;
+function parseBoundedByteLimit(raw, fallback, minBytes, maxBytes) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(maxBytes, Math.max(minBytes, Math.floor(n)));
+}
+const MAX_BACKUP_BYTES = parseBoundedByteLimit(
+  process.env.TM_MAX_BACKUP_BYTES,
+  256 * 1024 * 1024,
+  16 * 1024 * 1024,
+  1024 * 1024 * 1024
+);
 const MAX_ZIP_ENTRIES = 10_000;
-const MAX_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
+const MAX_ZIP_UNCOMPRESSED_BYTES = parseBoundedByteLimit(
+  process.env.TM_MAX_UNCOMPRESSED_BYTES,
+  512 * 1024 * 1024,
+  32 * 1024 * 1024,
+  2 * 1024 * 1024 * 1024
+);
 const MAX_ZIP_RATIO = 100;
 const PAPER_API_HOST = 'fill.papermc.io';
 const PAPER_ALLOWED_DOWNLOAD_HOSTS = new Set(['fill-data.papermc.io', 'fill.papermc.io']);
@@ -1700,7 +1715,7 @@ export function extractTarBufferSafely(tarBuf, serverId, destRelDir, opts = {}) 
       throw new Error(`TAR extraction blocked link/device entry "${entryName}".`);
     }
     entryName = entryName.replace(/^(?:\.\/)+/, '');
-    if (!entryName) continue;
+    if (!entryName || entryName === '.') continue;
     if (isUnsafeArchivePath(entryName)) {
       throw new Error(`TAR extraction blocked unsafe entry path "${entryName}".`);
     }
@@ -3191,12 +3206,20 @@ export async function executeOperation(op, deps = {}) {
       case 'backup.restore': {
         const fsOps = deps.fsOps || fs;
         const serverId = Number(op.serverId ?? p.serverId);
+        const restoreBackupId = Number(p.backupId || 0);
         const archiveRel = String(p.archivePath || '').trim();
         if (!archiveRel) {
           return {
             status: 'failed',
             exitCode: 400,
             resultMessage: 'Backup archive path is missing. Re-create or upload a valid backup first.',
+          };
+        }
+        if (archiveRel.startsWith('local:')) {
+          return {
+            status: 'failed',
+            exitCode: 409,
+            resultMessage: `Archive "${archiveRel}" is stored on the control plane, not on this VPS node. Export/convert it to ZIP or TAR.GZ and place it inside the server's .tm-backups/ directory before restoring.`,
           };
         }
 
@@ -3220,20 +3243,134 @@ export async function executeOperation(op, deps = {}) {
               resultMessage: 'Backup path escaped agent backup store.',
             };
           }
-          target = fsOps.existsSync(candidate1) ? candidate1 : candidate2;
+          let useCandidate1 = false;
+          try {
+            fsOps.lstatSync(candidate1);
+            useCandidate1 = true;
+          } catch (err) {
+            if (err?.code !== 'ENOENT') throw err;
+          }
+          target = useCandidate1 ? candidate1 : candidate2;
         } else {
           target = resolveSafeServerPath(serverId, archiveRel, { serversRoot }).target;
         }
 
-        if (!fsOps.existsSync(target)) {
+        // Pre-flight verification BEFORE running pre-restore snapshot or touching /data
+        let archiveStat;
+        try {
+          archiveStat = fsOps.lstatSync(target);
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            return {
+              status: 'failed',
+              exitCode: 404,
+              resultMessage: `Backup archive "${archiveRel}" was not found at ${target}.`,
+            };
+          }
+          if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+            const { baseDir } = resolveSafeServerPath(serverId, '', { serversRoot });
+            throw formatVolumeAccessError(err, target, baseDir, fsOps);
+          }
+          throw err;
+        }
+
+        if (archiveStat.isSymbolicLink() || !archiveStat.isFile()) {
           return {
             status: 'failed',
-            exitCode: 404,
-            resultMessage: `Backup archive "${archiveRel}" was not found.`,
+            exitCode: 400,
+            resultMessage: `Backup archive "${archiveRel}" is a symlink or non-regular file and was rejected.`,
+          };
+        }
+        if (archiveStat.size <= 0) {
+          return {
+            status: 'failed',
+            exitCode: 400,
+            resultMessage: `Backup archive "${archiveRel}" is empty (0 bytes).`,
+          };
+        }
+        const restoreMaxBytes = Number.isFinite(Number(deps.maxBackupBytes)) && Number(deps.maxBackupBytes) > 0
+          ? Number(deps.maxBackupBytes)
+          : MAX_BACKUP_BYTES;
+        if (archiveStat.size > restoreMaxBytes) {
+          return {
+            status: 'failed',
+            exitCode: 413,
+            resultMessage: `Backup archive "${archiveRel}" (${archiveStat.size} bytes) exceeds the safe restore memory limit (${restoreMaxBytes} bytes). Configure TM_MAX_BACKUP_BYTES if the host has sufficient RAM.`,
+          };
+        }
+        const expectedSizeBytes = Number(p.expectedSizeBytes || 0);
+        if (Number.isInteger(expectedSizeBytes) && expectedSizeBytes > 0 && archiveStat.size !== expectedSizeBytes) {
+          return {
+            status: 'failed',
+            exitCode: 409,
+            resultMessage: `Backup archive size mismatch before restore: expected ${expectedSizeBytes} bytes, found ${archiveStat.size} bytes at ${archiveRel}. Restore aborted safely.`,
           };
         }
 
-        // Optional atomic pre-restore snapshot created BEFORE overwriting any file
+        const archiveBuf = fsOps.readFileSync(target);
+        if (archiveBuf.length !== archiveStat.size) {
+          return {
+            status: 'failed',
+            exitCode: 409,
+            resultMessage: `Backup archive changed while reading (${archiveBuf.length} vs ${archiveStat.size} bytes). Restore aborted safely.`,
+          };
+        }
+
+        const expectedChecksum = typeof p.expectedChecksum === 'string' ? p.expectedChecksum.trim().toLowerCase() : '';
+        const actualChecksum = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+        if (expectedChecksum && /^[a-f0-9]{64}$/.test(expectedChecksum) && actualChecksum !== expectedChecksum) {
+          return {
+            status: 'failed',
+            exitCode: 409,
+            resultMessage: `Backup archive SHA-256 mismatch before restore: expected ${expectedChecksum.slice(0, 12)}..., found ${actualChecksum.slice(0, 12)}.... Restore aborted safely.`,
+          };
+        }
+
+        const lower = archiveRel.toLowerCase();
+        const isZip = archiveBuf.length >= 4 && archiveBuf[0] === 0x50 && archiveBuf[1] === 0x4b;
+        const isGzip = archiveBuf.length >= 2 && archiveBuf[0] === 0x1f && archiveBuf[1] === 0x8b;
+        const isZstd =
+          archiveBuf.length >= 4 &&
+          archiveBuf[0] === 0x28 &&
+          archiveBuf[1] === 0xb5 &&
+          archiveBuf[2] === 0x2f &&
+          archiveBuf[3] === 0xfd;
+        const isTar = archiveBuf.length >= 512 && archiveBuf.subarray(257, 262).toString('ascii') === 'ustar';
+        let preDecodedTar = null;
+        if (isGzip) {
+          preDecodedTar = zlib.gunzipSync(archiveBuf, { maxOutputLength: MAX_ZIP_UNCOMPRESSED_BYTES });
+          if (preDecodedTar.length < 512 || preDecodedTar.subarray(257, 262).toString('ascii') !== 'ustar') {
+            return {
+              status: 'failed',
+              exitCode: 400,
+              resultMessage: 'Single-file .gz payload cannot be auto-restored into /data root without a target filename.',
+            };
+          }
+        } else if (isZstd) {
+          if (typeof zlib.zstdDecompressSync !== 'function') {
+            return {
+              status: 'failed',
+              exitCode: 400,
+              resultMessage: 'Zstandard restore requires Node 22.15+ on the VPS node. Export this backup as ZIP or TAR.GZ first.',
+            };
+          }
+          preDecodedTar = zlib.zstdDecompressSync(archiveBuf, { maxOutputLength: MAX_ZIP_UNCOMPRESSED_BYTES });
+          if (preDecodedTar.length < 512 || preDecodedTar.subarray(257, 262).toString('ascii') !== 'ustar') {
+            return {
+              status: 'failed',
+              exitCode: 400,
+              resultMessage: 'Single-file .zst payload cannot be auto-restored into /data root without a target filename.',
+            };
+          }
+        } else if (!isZip && !isTar) {
+          return {
+            status: 'failed',
+            exitCode: 400,
+            resultMessage: `Unsupported VPS restore format for "${path.basename(lower)}". Export/convert it to ZIP, TAR, TAR.GZ, or TAR.ZST first.`,
+          };
+        }
+
+        // Optional atomic pre-restore snapshot created AFTER archive integrity check and BEFORE overwriting any file
         let preRestoreNote = '';
         let preRestoreMeta = null;
         if (p.createPreRestoreBackup && Number.isInteger(Number(p.preRestoreBackupId)) && Number(p.preRestoreBackupId) > 0) {
@@ -3262,78 +3399,45 @@ export async function executeOperation(op, deps = {}) {
           preRestoreNote = ` Pre-restore safety snapshot #${preBackupId} saved first.`;
         }
 
-        const archiveBuf = fsOps.readFileSync(target);
-        const lower = archiveRel.toLowerCase();
         let extracted;
-        if (archiveBuf.length >= 4 && archiveBuf[0] === 0x50 && archiveBuf[1] === 0x4b) {
+        if (isZip) {
           extracted = extractZipArchiveSafely(archiveBuf, serverId, '/', {
             fsOps,
             serversRoot,
             skipOwnership: Boolean(deps.skipOwnership),
           });
-        } else if (archiveBuf.length >= 2 && archiveBuf[0] === 0x1f && archiveBuf[1] === 0x8b) {
-          const raw = zlib.gunzipSync(archiveBuf, { maxOutputLength: MAX_ZIP_UNCOMPRESSED_BYTES });
-          if (raw.length >= 512 && raw.subarray(257, 262).toString('ascii') === 'ustar') {
-            extracted = extractTarBufferSafely(raw, serverId, '/', {
-              fsOps,
-              serversRoot,
-              skipOwnership: Boolean(deps.skipOwnership),
-            });
-          } else {
-            return {
-              status: 'failed',
-              exitCode: 400,
-              resultMessage: 'Single-file .gz payload cannot be auto-restored into /data root without a target filename.',
-            };
-          }
-        } else if (archiveBuf.length >= 4 && archiveBuf[0] === 0x28 && archiveBuf[1] === 0xb5 && archiveBuf[2] === 0x2f && archiveBuf[3] === 0xfd) {
-          if (typeof zlib.zstdDecompressSync !== 'function') {
-            return {
-              status: 'failed',
-              exitCode: 400,
-              resultMessage: 'Zstandard restore requires Node 22.15+ on the VPS node. Export this backup as ZIP or TAR.GZ first.',
-            };
-          }
-          const raw = zlib.zstdDecompressSync(archiveBuf, { maxOutputLength: MAX_ZIP_UNCOMPRESSED_BYTES });
-          if (raw.length >= 512 && raw.subarray(257, 262).toString('ascii') === 'ustar') {
-            extracted = extractTarBufferSafely(raw, serverId, '/', {
-              fsOps,
-              serversRoot,
-              skipOwnership: Boolean(deps.skipOwnership),
-            });
-          } else {
-            return {
-              status: 'failed',
-              exitCode: 400,
-              resultMessage: 'Single-file .zst payload cannot be auto-restored into /data root without a target filename.',
-            };
-          }
-        } else if (archiveBuf.length >= 512 && archiveBuf.subarray(257, 262).toString('ascii') === 'ustar') {
-          extracted = extractTarBufferSafely(archiveBuf, serverId, '/', {
+        } else if (preDecodedTar) {
+          extracted = extractTarBufferSafely(preDecodedTar, serverId, '/', {
             fsOps,
             serversRoot,
             skipOwnership: Boolean(deps.skipOwnership),
           });
         } else {
-          return {
-            status: 'failed',
-            exitCode: 400,
-            resultMessage: `Unsupported VPS restore format for "${path.basename(lower)}". Export/convert it to ZIP, TAR, TAR.GZ, or TAR.ZST first.`,
-          };
+          extracted = extractTarBufferSafely(archiveBuf, serverId, '/', {
+            fsOps,
+            serversRoot,
+            skipOwnership: Boolean(deps.skipOwnership),
+          });
         }
 
-        return {
-          status: 'completed',
-          exitCode: 0,
-          resultMessage: `Restored ${extracted.extractedCount} file(s) from ${archiveRel} safely into /data.${preRestoreNote}`,
-          meta: preRestoreMeta
+        const meta = {
+          ...(restoreBackupId > 0 ? { backupId: restoreBackupId } : {}),
+          restoredFiles: extracted.extractedCount,
+          ...(preRestoreMeta
             ? {
                 preRestoreBackupId: Number(p.preRestoreBackupId),
                 preRestoreSizeBytes: preRestoreMeta.sizeBytes,
                 preRestoreChecksum: preRestoreMeta.checksum,
                 preRestoreArchivePath: preRestoreMeta.archivePath,
               }
-            : undefined,
+            : {}),
+        };
+
+        return {
+          status: 'completed',
+          exitCode: 0,
+          resultMessage: `Verified SHA-256 (${actualChecksum.slice(0, 12)}..., ${archiveStat.size} bytes) and restored ${extracted.extractedCount} file(s) from ${archiveRel} safely into /data.${preRestoreNote}`,
+          meta,
         };
       }
 

@@ -2261,3 +2261,187 @@ test('v1.1.4: apiJson sets Connection:close and surfaces cause details, processO
   assert.match(logs[0], /op #1 \(files\.move\) \[HTTP 400\]/);
 });
 
+function buildUstarTarBuffer(entries) {
+  const parts = [];
+  for (const e of entries) {
+    const hdr = Buffer.alloc(512, 0);
+    const nameBytes = Buffer.from(e.name, 'utf8');
+    nameBytes.copy(hdr, 0, 0, Math.min(nameBytes.length, 100));
+    const isDir = Boolean(e.isDir);
+    const content = isDir ? Buffer.alloc(0) : Buffer.from(e.content || '');
+    hdr.write(isDir ? '0000755\0' : '0000644\0', 100, 'ascii');
+    hdr.write('0000000\0', 108, 'ascii');
+    hdr.write('0000000\0', 116, 'ascii');
+    hdr.write(`${content.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+    hdr.write('00000000000\0', 136, 'ascii');
+    hdr.fill(0x20, 148, 156);
+    hdr[156] = isDir ? 0x35 : 0x30;
+    hdr.write('ustar\0', 257, 'ascii');
+    hdr.write('00', 263, 'ascii');
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    hdr.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+    parts.push(hdr);
+    if (!isDir && content.length > 0) {
+      parts.push(content);
+      const pad = (512 - (content.length % 512)) % 512;
+      if (pad > 0) parts.push(Buffer.alloc(pad, 0));
+    }
+  }
+  parts.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(parts);
+}
+
+test('v1.1.5: backup.restore verifies existence, non-symlink, size, SHA-256, and format BEFORE creating pre-restore snapshot', async () => {
+  const { createHash } = await import('node:crypto');
+  const { gzipSync } = await import('node:zlib');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agent-restore-v115-'));
+  try {
+    const srvDir = path.join(tmpRoot, 'tm-srv-6');
+    const bkDir = path.join(srvDir, '.tm-backups');
+    fs.mkdirSync(bkDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(srvDir, 'server.properties'), 'motd=BeforeRestore\n');
+
+    // 1. Reject control-plane local: path directly on agent
+    const localRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 99,
+          archivePath: 'local:backup-99-abcdef012345.7z',
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 901,
+        },
+      },
+      { serversRoot: tmpRoot, skipOwnership: true }
+    );
+    assert.equal(localRes.status, 'failed');
+    assert.equal(localRes.exitCode, 409);
+    assert.match(localRes.resultMessage, /control plane/i);
+
+    // Build a valid tar.gz containing '.' and './server.properties' and './world/level.dat'
+    const tarRaw = buildUstarTarBuffer([
+      { name: '.', isDir: true },
+      { name: './server.properties', content: 'motd=RestoredFromBackup13\n' },
+      { name: './world/level.dat', content: 'LEVELDATA' },
+    ]);
+    const gzBuf = gzipSync(tarRaw);
+    const gzSha = createHash('sha256').update(gzBuf).digest('hex');
+    const bk13Path = path.join(bkDir, 'backup-13-1798777217724.tar.gz');
+    fs.writeFileSync(bk13Path, gzBuf, { mode: 0o600 });
+
+    // 2. Reject size mismatch BEFORE creating pre-restore backup
+    const badSizeRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 13,
+          archivePath: '.tm-backups/backup-13-1798777217724.tar.gz',
+          expectedSizeBytes: gzBuf.length + 5,
+          expectedChecksum: gzSha,
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 902,
+        },
+      },
+      { serversRoot: tmpRoot, skipOwnership: true }
+    );
+    assert.equal(badSizeRes.status, 'failed');
+    assert.equal(badSizeRes.exitCode, 409);
+    assert.match(badSizeRes.resultMessage, /size mismatch/i);
+    assert.equal(fs.readdirSync(bkDir).length, 1, 'must NOT create pre-restore snapshot on bad size');
+
+    // 3. Reject SHA-256 mismatch BEFORE creating pre-restore backup
+    const badShaRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 13,
+          archivePath: '.tm-backups/backup-13-1798777217724.tar.gz',
+          expectedSizeBytes: gzBuf.length,
+          expectedChecksum: '0'.repeat(64),
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 903,
+        },
+      },
+      { serversRoot: tmpRoot, skipOwnership: true }
+    );
+    assert.equal(badShaRes.status, 'failed');
+    assert.equal(badShaRes.exitCode, 409);
+    assert.match(badShaRes.resultMessage, /SHA-256 mismatch/i);
+    assert.equal(fs.readdirSync(bkDir).length, 1, 'must NOT create pre-restore snapshot on checksum mismatch');
+
+    // 4. Reject symlink archive BEFORE creating pre-restore backup
+    const symPath = path.join(bkDir, 'backup-14-sym.tar.gz');
+    fs.symlinkSync(bk13Path, symPath);
+    const symRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 14,
+          archivePath: '.tm-backups/backup-14-sym.tar.gz',
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 904,
+        },
+      },
+      { serversRoot: tmpRoot, skipOwnership: true }
+    );
+    assert.equal(symRes.status, 'failed');
+    assert.match(symRes.resultMessage, /symlink|symbolic link/i);
+    assert.equal(fs.readdirSync(bkDir).length, 2, 'must NOT create pre-restore snapshot on symlink');
+
+    // 5. Reject unsupported 7z archive BEFORE creating pre-restore backup
+    const fake7z = path.join(bkDir, 'backup-15-fake.7z');
+    fs.writeFileSync(fake7z, Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]));
+    const sevenZRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 15,
+          archivePath: '.tm-backups/backup-15-fake.7z',
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 905,
+        },
+      },
+      { serversRoot: tmpRoot, skipOwnership: true }
+    );
+    assert.equal(sevenZRes.status, 'failed');
+    assert.equal(sevenZRes.exitCode, 400);
+    assert.match(sevenZRes.resultMessage, /Unsupported VPS restore format/i);
+
+    // 6. Successful verified restore of backup-13 tar.gz with exact size + SHA-256 + pre-restore safety snapshot
+    const okRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 13,
+          archivePath: '.tm-backups/backup-13-1798777217724.tar.gz',
+          expectedSizeBytes: gzBuf.length,
+          expectedChecksum: gzSha,
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 906,
+        },
+      },
+      { serversRoot: tmpRoot, skipOwnership: true }
+    );
+    assert.equal(okRes.status, 'completed', okRes.resultMessage);
+    assert.equal(okRes.meta.backupId, 13);
+    assert.equal(okRes.meta.restoredFiles, 2);
+    assert.equal(okRes.meta.preRestoreBackupId, 906);
+    assert.equal(fs.readFileSync(path.join(srvDir, 'server.properties'), 'utf8'), 'motd=RestoredFromBackup13\n');
+    assert.equal(fs.readFileSync(path.join(srvDir, 'world', 'level.dat'), 'utf8'), 'LEVELDATA');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

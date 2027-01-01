@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# TM Node Agent Installer v1.1.4 (Ubuntu 22.04 LTS / 24.04 LTS)
+# TM Node Agent Installer v1.1.5 (Ubuntu 22.04 LTS / 24.04 LTS)
 # Non-destructive: never removes existing Docker containers, images, or volumes.
 # Security: downloads exact matching release over HTTPS (TLS 1.2+, no redirects),
 # verifies SHA-256, JS syntax, and version via static text parsing (never executes
@@ -17,7 +17,7 @@ SERVICE_FILE="/etc/systemd/system/tm-node-agent.service"
 DROPIN_DIR="/etc/systemd/system/tm-node-agent.service.d"
 BACKUP_DROPIN_DIR="/etc/tm-node-agent/removed-dropins"
 
-echo "=== TM HOSTING — TM Node Agent Installer v1.1.4 ==="
+echo "=== TM HOSTING — TM Node Agent Installer v1.1.5 ==="
 
 if [[ $EUID -ne 0 ]]; then
   echo "ERROR: Run this installer with sudo/root privileges."
