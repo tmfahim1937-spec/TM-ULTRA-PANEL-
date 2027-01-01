@@ -1,0 +1,6 @@
+{
+  "name": "TM HOSTING",
+  "description": "Enterprise-level Minecraft Java and Bedrock hosting control panel powered by Pterodactyl APIs and PostgreSQL.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
