@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import { backupStorageConfigs, backups, nodeOperations, nodes, servers, subusers } from '../../db/schema.ts';
@@ -30,6 +30,7 @@ import {
   appendVerifiedUploadChunk,
   checkBackupStorageHealth,
   classifyBackupStoragePath,
+  evaluateBackupRestoreEligibility,
   findMatchingResumableSession,
   getBackupStorageRoot,
   inspectControlPlaneBackupOnDisk,
@@ -167,17 +168,91 @@ backupsRouter.get('/backups/capabilities', requireAuth, (_req, res) => {
   });
 });
 
+async function getServerRestoreContext(srv: typeof servers.$inferSelect) {
+  let node: typeof nodes.$inferSelect | null = null;
+  let effectiveStatus: ReturnType<typeof computeEffectiveNodeStatus> = 'not_configured';
+  if (srv.nodeId) {
+    const [n] = await db.select().from(nodes).where(eq(nodes.id, srv.nodeId)).limit(1);
+    if (n) {
+      node = n;
+      effectiveStatus = computeEffectiveNodeStatus({
+        agentStatus: n.agentStatus,
+        maintenanceMode: n.maintenanceMode,
+        lastHeartbeatAt: n.lastHeartbeatAt,
+      });
+    }
+  }
+  const recentOps = await db
+    .select({
+      id: nodeOperations.id,
+      status: nodeOperations.status,
+      exitCode: nodeOperations.exitCode,
+      resultMessage: nodeOperations.resultMessage,
+      payload: nodeOperations.payload,
+      createdAt: nodeOperations.createdAt,
+      startedAt: nodeOperations.startedAt,
+      completedAt: nodeOperations.completedAt,
+    })
+    .from(nodeOperations)
+    .where(and(eq(nodeOperations.serverId, srv.id), eq(nodeOperations.operationType, 'backup.restore')))
+    .orderBy(desc(nodeOperations.createdAt), desc(nodeOperations.id))
+    .limit(5);
+
+  const activeRestoreOp =
+    recentOps.find((o) => o.status === 'queued' || o.status === 'dispatched') ?? null;
+  const latestRestoreOp = recentOps[0] ?? null;
+
+  return {
+    node,
+    nodeInfo: node
+      ? {
+          id: node.id,
+          name: node.name,
+          effectiveStatus,
+          effectiveStatusLabel: formatNodeStatusLabel(effectiveStatus),
+          agentVersion: node.agentVersion || '',
+        }
+      : null,
+    activeRestoreOp: activeRestoreOp
+      ? {
+          id: activeRestoreOp.id,
+          status: activeRestoreOp.status,
+          backupId:
+            typeof (activeRestoreOp.payload as Record<string, unknown> | null)?.['backupId'] === 'number'
+              ? ((activeRestoreOp.payload as Record<string, unknown>)['backupId'] as number)
+              : null,
+          createdAt: activeRestoreOp.createdAt,
+          startedAt: activeRestoreOp.startedAt,
+        }
+      : null,
+    latestRestoreOp: latestRestoreOp
+      ? {
+          id: latestRestoreOp.id,
+          status: latestRestoreOp.status,
+          exitCode: latestRestoreOp.exitCode,
+          resultMessage: latestRestoreOp.resultMessage,
+          backupId:
+            typeof (latestRestoreOp.payload as Record<string, unknown> | null)?.['backupId'] === 'number'
+              ? ((latestRestoreOp.payload as Record<string, unknown>)['backupId'] as number)
+              : null,
+          createdAt: latestRestoreOp.createdAt,
+          completedAt: latestRestoreOp.completedAt,
+        }
+      : null,
+  };
+}
+
 // 2. List backups for a server
 backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, res) => {
   const serverId = parseInt(String(req.params['id']), 10);
   const srv = await requireBackupServerAccess(req, res, serverId);
   if (!srv) return;
 
-  const rows = await db
-    .select()
-    .from(backups)
-    .where(eq(backups.serverId, srv.id))
-    .orderBy(desc(backups.createdAt));
+  const [rows, restoreCtx, storageCfgRows] = await Promise.all([
+    db.select().from(backups).where(eq(backups.serverId, srv.id)).orderBy(desc(backups.createdAt)),
+    getServerRestoreContext(srv),
+    db.select().from(backupStorageConfigs).limit(1),
+  ]);
   const { root: storageRoot, stagingRoot, isCustomConfigured } = getStoragePaths();
   const storageHealth = checkBackupStorageHealth(storageRoot, isCustomConfigured);
   const activeUploads = listResumableUploadSessions(stagingRoot, req.dbUser!.id, srv.id, STAGING_TTL_MS).map((u) => ({
@@ -195,12 +270,26 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     progressPercent: u.totalSize > 0 ? Math.round((u.bytesReceived / u.totalSize) * 100) : 0,
     updatedAtMs: u.updatedAtMs || u.createdAtMs,
   }));
-  const enrichedBackups = rows.map((b) => ({
-    ...b,
-    storageInfo: inspectControlPlaneBackupOnDisk(b, storageRoot, { computeChecksum: false }),
-  }));
+  const enrichedBackups = rows.map((b) => {
+    const storageInfo = inspectControlPlaneBackupOnDisk(b, storageRoot, { computeChecksum: false });
+    const restoreEligibility = evaluateBackupRestoreEligibility({
+      backup: b,
+      storageInfo,
+      nodeAssigned: Boolean(restoreCtx.nodeInfo),
+      nodeStatus: restoreCtx.nodeInfo?.effectiveStatus ?? null,
+      nodeStatusLabel: restoreCtx.nodeInfo?.effectiveStatusLabel ?? null,
+      agentVersion: restoreCtx.nodeInfo?.agentVersion ?? null,
+      serverStatus: srv.status,
+      activeRestoreOpId: restoreCtx.activeRestoreOp?.id ?? null,
+    });
+    return {
+      ...b,
+      storageInfo,
+      restoreEligibility,
+    };
+  });
   const storageUsageBytes = rows.reduce((sum, b) => sum + (b.sizeBytes || 0), 0);
-  const [storageCfg] = await db.select().from(backupStorageConfigs).limit(1);
+  const storageCfg = storageCfgRows[0];
   const { maxUploadBytes, chunkSizeBytes } = getBackupUploadLimits();
 
   res.json({
@@ -209,6 +298,10 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     s3Configured: Boolean((process.env['S3_BUCKET'] || '').trim() && (process.env['S3_ACCESS_KEY_ID'] || '').trim()),
     persistentStorageConfigured: isCustomConfigured,
     storageHealth,
+    serverStatus: srv.status,
+    nodeInfo: restoreCtx.nodeInfo,
+    activeRestoreOp: restoreCtx.activeRestoreOp,
+    latestRestoreOp: restoreCtx.latestRestoreOp,
     activeUploads,
     retentionDays: storageCfg?.retentionDays ?? 14,
     maxUploadBytes,
@@ -1274,7 +1367,97 @@ backupsRouter.delete('/servers/:id/backups/:backupId', requireAuth, async (req: 
   res.json({ deleted: true });
 });
 
-// 13. Queue backup restore on TM Node Agent (with optional automatic pre-restore safety backup, ON by default)
+// 12b. Restore preflight (verifies archive existence, exact size, SHA-256, entries/symlinks, node/agent compatibility, and previews contents to be replaced)
+backupsRouter.get('/servers/:id/backups/:backupId/restore-preflight', requireAuth, async (req: AuthRequest, res) => {
+  const serverId = parseInt(String(req.params['id']), 10);
+  const backupId = parseInt(String(req.params['backupId']), 10);
+  const srv = await requireBackupServerAccess(req, res, serverId);
+  if (!srv || !Number.isInteger(backupId)) {
+    if (srv) res.status(400).json({ error: 'Invalid backup ID.' });
+    return;
+  }
+
+  const [bk] = await db
+    .select()
+    .from(backups)
+    .where(and(eq(backups.id, backupId), eq(backups.serverId, srv.id)))
+    .limit(1);
+  if (!bk) {
+    res.status(404).json({ error: 'Backup not found.' });
+    return;
+  }
+
+  const storageRoot = getStoragePaths().root;
+  const [storageInfo, restoreCtx] = await Promise.all([
+    Promise.resolve(inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true })),
+    getServerRestoreContext(srv),
+  ]);
+
+  let validation: {
+    format: string | null;
+    formatLabel: string;
+    entryCount: number;
+    totalUncompressedBytes: number;
+    compressedBytes: number;
+    minecraftContents: {
+      worlds: string[];
+      hasPlugins: boolean;
+      hasMods: boolean;
+      hasConfigs: boolean;
+      hasDatabases: boolean;
+      hasServerJar: boolean;
+    };
+    sampleEntries: string[];
+  } | null = null;
+  let archiveValidationError: string | null | undefined = undefined;
+
+  if (storageInfo.location === 'control_plane' && storageInfo.state === 'available') {
+    const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
+    if (filePath) {
+      const val = await validateArchiveFile(filePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
+      if (!val.valid || !val.format) {
+        archiveValidationError = val.error || 'Archive failed entry safety or integrity verification.';
+      } else {
+        archiveValidationError = null;
+        const spec = FORMAT_BY_ID[val.format];
+        validation = {
+          format: val.format,
+          formatLabel: spec?.label || val.format.toUpperCase(),
+          entryCount: val.entryCount,
+          totalUncompressedBytes: val.totalUncompressedBytes,
+          compressedBytes: val.compressedBytes,
+          minecraftContents: val.minecraftContents,
+          sampleEntries: val.sampleEntries,
+        };
+      }
+    }
+  }
+
+  const eligibility = evaluateBackupRestoreEligibility({
+    backup: bk,
+    storageInfo,
+    nodeAssigned: Boolean(restoreCtx.nodeInfo),
+    nodeStatus: restoreCtx.nodeInfo?.effectiveStatus ?? null,
+    nodeStatusLabel: restoreCtx.nodeInfo?.effectiveStatusLabel ?? null,
+    agentVersion: restoreCtx.nodeInfo?.agentVersion ?? null,
+    serverStatus: srv.status,
+    activeRestoreOpId: restoreCtx.activeRestoreOp?.id ?? null,
+    archiveValidationError,
+  });
+
+  res.json({
+    ok: true,
+    backup: bk,
+    storageInfo,
+    serverStatus: srv.status,
+    nodeInfo: restoreCtx.nodeInfo,
+    activeRestoreOp: restoreCtx.activeRestoreOp,
+    validation,
+    ...eligibility,
+  });
+});
+
+// 13. Queue backup restore on TM Node Agent (with preflight checks, duplicate-restore guard, control-plane delivery/conversion, and optional pre-restore safety snapshot)
 backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async (req: AuthRequest, res) => {
   const serverId = parseInt(String(req.params['id']), 10);
   const backupId = parseInt(String(req.params['backupId']), 10);
@@ -1301,86 +1484,158 @@ backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async 
     res.status(404).json({ error: 'Backup not found.' });
     return;
   }
-  if (!srv.nodeId) {
-    res.status(503).json({ error: 'Server must be assigned to an online TM Node Agent VPS before restoring backups.' });
-    return;
-  }
-  const [node] = await db.select().from(nodes).where(eq(nodes.id, srv.nodeId)).limit(1);
-  const eff = node
-    ? computeEffectiveNodeStatus({
-        agentStatus: node.agentStatus,
-        maintenanceMode: node.maintenanceMode,
-        lastHeartbeatAt: node.lastHeartbeatAt,
-      })
-    : 'not_configured';
-  if (!node || eff !== 'online') {
-    res.status(503).json({ error: `Assigned node is currently ${formatNodeStatusLabel(eff)}.` });
-    return;
+
+  const storageRoot = getStoragePaths().root;
+  const storageInfo = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
+  const restoreCtx = await getServerRestoreContext(srv);
+
+  let archiveValidationError: string | null | undefined = undefined;
+  if (storageInfo.location === 'control_plane' && storageInfo.state === 'available') {
+    const filePath = resolveSafeBackupFile(srv.id, bk.storagePath);
+    if (!filePath) {
+      archiveValidationError = 'Backup path failed directory confinement check.';
+    } else {
+      const val = await validateArchiveFile(filePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
+      archiveValidationError = val.valid && val.format
+        ? null
+        : val.error || 'Archive failed entry safety or integrity verification.';
+    }
   }
 
-  // Pre-flight storage, format, size & checksum verification BEFORE creating a pre-restore snapshot or queuing op
-  const storageInfo = inspectControlPlaneBackupOnDisk(bk, getStoragePaths().root, { computeChecksum: true });
-  if (!storageInfo.restorable) {
+  const eligibility = evaluateBackupRestoreEligibility({
+    backup: bk,
+    storageInfo,
+    nodeAssigned: Boolean(restoreCtx.nodeInfo),
+    nodeStatus: restoreCtx.nodeInfo?.effectiveStatus ?? null,
+    nodeStatusLabel: restoreCtx.nodeInfo?.effectiveStatusLabel ?? null,
+    agentVersion: restoreCtx.nodeInfo?.agentVersion ?? null,
+    serverStatus: srv.status,
+    activeRestoreOpId: restoreCtx.activeRestoreOp?.id ?? null,
+    archiveValidationError,
+  });
+
+  if (!eligibility.eligible || !restoreCtx.node) {
     const statusCode =
       storageInfo.state === 'missing'
         ? 404
         : storageInfo.state === 'invalid_path' || storageInfo.state === 'symlink_blocked'
           ? 400
-          : 409;
+          : !restoreCtx.node || restoreCtx.nodeInfo?.effectiveStatus !== 'online'
+            ? 503
+            : 409;
     res.status(statusCode).json({
-      error: storageInfo.restoreBlockReason || 'Backup archive is not ready to restore.',
+      error: eligibility.primaryReason || 'Backup archive is not eligible for restore.',
       code:
         storageInfo.state === 'missing'
           ? 'ARCHIVE_MISSING_IN_STORAGE'
-          : storageInfo.location === 'control_plane'
-            ? 'CONTROL_PLANE_ARCHIVE_NOT_ON_VPS'
-            : storageInfo.state.toUpperCase(),
+          : archiveValidationError
+            ? 'ARCHIVE_SAFETY_CHECK_FAILED'
+            : restoreCtx.activeRestoreOp
+              ? 'RESTORE_ALREADY_IN_PROGRESS'
+              : eligibility.minAgentVersion
+                ? 'RESTORE_PREFLIGHT_FAILED'
+                : storageInfo.state.toUpperCase(),
+      blockers: eligibility.blockers,
+      warnings: eligibility.warnings,
       recoveryHint: storageInfo.recoveryHint,
       storageInfo,
+      eligibility,
     });
     return;
   }
 
-  let preRestoreBackup: typeof backups.$inferSelect | null = null;
-  if (parsed.data.createPreRestoreBackup) {
-    const [inserted] = await db
-      .insert(backups)
+  const isControlPlaneDelivery =
+    eligibility.deliveryMode === 'control_plane_stream' ||
+    eligibility.deliveryMode === 'control_plane_convert_stream';
+  const deliveryFormat = eligibility.requiresConversion
+    ? eligibility.conversionTargetFormat || 'tar.gz'
+    : bk.archiveFormat;
+
+  const outcome = await db.transaction(async (tx) => {
+    const existingActive = await tx
+      .select({ id: nodeOperations.id })
+      .from(nodeOperations)
+      .where(
+        and(
+          eq(nodeOperations.serverId, srv.id),
+          eq(nodeOperations.operationType, 'backup.restore'),
+          inArray(nodeOperations.status, ['queued', 'dispatched'])
+        )
+      )
+      .limit(1);
+    if (existingActive.length > 0) {
+      return { conflict: true as const, activeOpId: existingActive[0].id };
+    }
+
+    let preRestoreBackup: typeof backups.$inferSelect | null = null;
+    if (parsed.data.createPreRestoreBackup) {
+      const [inserted] = await tx
+        .insert(backups)
+        .values({
+          serverId: srv.id,
+          name: `Pre-Restore (${bk.name})`.slice(0, 120),
+          description: `Automatic safety snapshot created before restoring backup #${bk.id} ("${bk.name}").`.slice(0, 240),
+          scope: 'full',
+          archiveFormat: 'zip',
+          sourceType: 'agent',
+          isAutomatic: true,
+          progressPercent: 5,
+          status: 'pending',
+        })
+        .returning();
+      preRestoreBackup = inserted;
+    }
+
+    const basePayload: Record<string, unknown> = {
+      serverId: srv.id,
+      backupId: bk.id,
+      archivePath: bk.storagePath,
+      archiveFormat: deliveryFormat,
+      sourceArchiveFormat: bk.archiveFormat,
+      archiveSource: isControlPlaneDelivery ? 'control_plane' : 'vps_local',
+      scope: bk.scope,
+      ...(bk.sizeBytes > 0 ? { expectedSizeBytes: bk.sizeBytes } : {}),
+      ...(isValidSha256Hex(bk.checksum) ? { expectedChecksum: bk.checksum.trim().toLowerCase() } : {}),
+      createPreRestoreBackup: Boolean(preRestoreBackup),
+      ...(preRestoreBackup ? { preRestoreBackupId: preRestoreBackup.id } : {}),
+    };
+
+    const [op] = await tx
+      .insert(nodeOperations)
       .values({
+        nodeId: restoreCtx.node!.id,
         serverId: srv.id,
-        name: `Pre-Restore (${bk.name})`.slice(0, 120),
-        description: `Automatic safety snapshot created before restoring backup #${bk.id} ("${bk.name}").`.slice(0, 240),
-        scope: 'full',
-        archiveFormat: 'zip',
-        sourceType: 'agent',
-        isAutomatic: true,
-        progressPercent: 5,
-        status: 'pending',
+        operationType: 'backup.restore',
+        status: 'queued',
+        payload: basePayload,
+        requestedByUserId: req.dbUser!.id,
       })
       .returning();
-    preRestoreBackup = inserted;
-  }
 
-  const [op] = await db
-    .insert(nodeOperations)
-    .values({
-      nodeId: node.id,
-      serverId: srv.id,
-      operationType: 'backup.restore',
-      status: 'queued',
-      payload: {
-        serverId: srv.id,
-        backupId: bk.id,
-        archivePath: bk.storagePath,
-        archiveFormat: bk.archiveFormat,
-        scope: bk.scope,
-        ...(bk.sizeBytes > 0 ? { expectedSizeBytes: bk.sizeBytes } : {}),
-        ...(isValidSha256Hex(bk.checksum) ? { expectedChecksum: bk.checksum.trim().toLowerCase() } : {}),
-        createPreRestoreBackup: Boolean(preRestoreBackup),
-        ...(preRestoreBackup ? { preRestoreBackupId: preRestoreBackup.id } : {}),
-      },
-      requestedByUserId: req.dbUser!.id,
-    })
-    .returning();
+    if (isControlPlaneDelivery) {
+      const downloadPath = `/api/agent/operations/${op.id}/restore-archive`;
+      await tx
+        .update(nodeOperations)
+        .set({
+          payload: {
+            ...basePayload,
+            downloadPath,
+            requiresConversion: eligibility.requiresConversion,
+          },
+        })
+        .where(eq(nodeOperations.id, op.id));
+    }
+
+    return { conflict: false as const, op, preRestoreBackup };
+  });
+
+  if (outcome.conflict) {
+    res.status(409).json({
+      error: `Restore operation #${outcome.activeOpId} is already in progress for this server.`,
+      code: 'RESTORE_ALREADY_IN_PROGRESS',
+    });
+    return;
+  }
 
   await recordAuditLog({
     userId: req.dbUser!.id,
@@ -1390,17 +1645,25 @@ backupsRouter.post('/servers/:id/backups/:backupId/restore', requireAuth, async 
     resourceId: String(bk.id),
     details: {
       serverId: srv.id,
-      operationId: op.id,
-      preRestoreBackupId: preRestoreBackup?.id ?? null,
+      operationId: outcome.op.id,
+      deliveryMode: eligibility.deliveryMode,
+      requiresConversion: eligibility.requiresConversion,
+      deliveryFormat,
+      preRestoreBackupId: outcome.preRestoreBackup?.id ?? null,
     },
   });
 
+  const convNote = eligibility.requiresConversion
+    ? ` (${String(bk.archiveFormat).toUpperCase()} will be converted safely to ${String(deliveryFormat).toUpperCase()} for delivery)`
+    : '';
   res.status(201).json({
     ok: true,
-    operationId: op.id,
-    preRestoreBackup,
-    message: preRestoreBackup
-      ? `Restore queued (#${op.id}) for "${bk.name}" with automatic pre-restore safety backup #${preRestoreBackup.id}.`
-      : `Restore queued (#${op.id}) for backup "${bk.name}".`,
+    operationId: outcome.op.id,
+    deliveryMode: eligibility.deliveryMode,
+    preRestoreBackup: outcome.preRestoreBackup,
+    warnings: eligibility.warnings,
+    message: outcome.preRestoreBackup
+      ? `Restore queued (#${outcome.op.id}) for "${bk.name}"${convNote} with automatic pre-restore safety backup #${outcome.preRestoreBackup.id}.`
+      : `Restore queued (#${outcome.op.id}) for backup "${bk.name}"${convNote}.`,
   });
 });

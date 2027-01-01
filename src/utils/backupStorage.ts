@@ -21,6 +21,12 @@ export type BackupStorageState =
   | 'checksum_mismatch'
   | 'invalid_path';
 
+export type BackupDeliveryMode =
+  | 'vps_local'
+  | 'control_plane_stream'
+  | 'control_plane_convert_stream'
+  | 'none';
+
 export interface BackupStorageInfo {
   location: BackupStorageLocation;
   state: BackupStorageState;
@@ -31,6 +37,11 @@ export interface BackupStorageInfo {
   sizeMatches?: boolean | null;
   checksumMatches?: boolean | null;
   restorable: boolean;
+  formatRestorable?: boolean;
+  deliveryMode?: BackupDeliveryMode;
+  requiresConversion?: boolean;
+  conversionTargetFormat?: 'tar.gz' | null;
+  minAgentVersion?: string | null;
   restoreBlockReason?: string;
   recoveryHint?: string;
 }
@@ -42,8 +53,11 @@ const AGENT_STORE_FILE_RE =
 const VPS_VOLUME_BACKUP_RE =
   /^\.tm-backups\/backup-[a-zA-Z0-9._-]+\.(zip|tar\.gz|tgz|tar\.bz2|tar\.xz|tar\.zst|tar|gz|bz2|xz|zst)$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const RESTORE_DOWNLOAD_PATH_RE = /^\/api\/agent\/operations\/\d+\/restore-archive$/;
 
 export const AGENT_RESTORABLE_FORMATS = new Set(['zip', 'tar', 'tar.gz', 'tgz', 'tar.zst']);
+export const CONTROL_PLANE_CONVERTIBLE_FORMATS = new Set(['7z', 'rar', 'tar.bz2', 'tbz2', 'tbz', 'tar.xz', 'txz']);
+export const MIN_AGENT_VERSION_FOR_CP_RESTORE = '1.1.6';
 
 export function getBackupStorageRoot(
   envDir: string | undefined = process.env['BACKUP_STORAGE_DIR'],
@@ -122,6 +136,46 @@ export function isFormatRestorableOnAgent(
   );
 }
 
+export function isFormatConvertibleForRestore(
+  archiveFormat: string | null | undefined,
+  storagePath?: string | null
+): boolean {
+  const fmt = String(archiveFormat || '').trim().toLowerCase();
+  if (CONTROL_PLANE_CONVERTIBLE_FORMATS.has(fmt)) return true;
+  const lowerPath = String(storagePath || '').trim().toLowerCase();
+  return (
+    lowerPath.endsWith('.7z') ||
+    lowerPath.endsWith('.rar') ||
+    lowerPath.endsWith('.tar.bz2') ||
+    lowerPath.endsWith('.tbz2') ||
+    lowerPath.endsWith('.tbz') ||
+    lowerPath.endsWith('.tar.xz') ||
+    lowerPath.endsWith('.txz')
+  );
+}
+
+export function isValidRestoreDownloadPath(downloadPath: unknown): downloadPath is string {
+  return typeof downloadPath === 'string' && RESTORE_DOWNLOAD_PATH_RE.test(downloadPath.trim());
+}
+
+export function compareSemverVersions(a: string | null | undefined, b: string | null | undefined): number {
+  const parse = (raw: string | null | undefined) => {
+    const clean = String(raw || '').trim().replace(/^v/i, '');
+    const m = clean.match(/^(\d+)\.(\d+)\.(\d+)/);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])] as const;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
 export interface BackupRecordLike {
   id: number;
   serverId: number;
@@ -149,6 +203,10 @@ export function inspectControlPlaneBackupOnDisk(
         state: 'remote_unverified',
         fileExists: null,
         restorable: false,
+        formatRestorable: false,
+        deliveryMode: 'none',
+        requiresConversion: false,
+        conversionTargetFormat: null,
         restoreBlockReason: `Archive format "${bk.archiveFormat || 'unknown'}" cannot be restored directly on the VPS node. Convert or recreate it as ZIP, TAR, TAR.GZ, or TAR.ZST first.`,
       };
     }
@@ -157,6 +215,10 @@ export function inspectControlPlaneBackupOnDisk(
       state: 'remote_unverified',
       fileExists: null,
       restorable: true,
+      formatRestorable: true,
+      deliveryMode: 'vps_local',
+      requiresConversion: false,
+      conversionTargetFormat: null,
       recoveryHint:
         'Stored on the remote VPS node. The TM Node Agent verifies existence, exact size, and SHA-256 before modifying server files.',
     };
@@ -276,6 +338,28 @@ export function inspectControlPlaneBackupOnDisk(
   }
 
   const fmtLabel = String(bk.archiveFormat || '').toUpperCase() || 'ARCHIVE';
+  const nativeOnAgent = isFormatRestorableOnAgent(bk.archiveFormat, bk.storagePath);
+  const convertibleOnControlPlane = isFormatConvertibleForRestore(bk.archiveFormat, bk.storagePath);
+
+  if (!nativeOnAgent && !convertibleOnControlPlane) {
+    return {
+      location: 'control_plane',
+      state: 'available',
+      fileExists: true,
+      actualSizeBytes: st.size,
+      actualChecksum,
+      sizeMatches,
+      checksumMatches,
+      restorable: false,
+      formatRestorable: false,
+      deliveryMode: 'none',
+      requiresConversion: false,
+      conversionTargetFormat: null,
+      restoreBlockReason: `Single-file ${fmtLabel} streams cannot be auto-restored into the server root without a destination filename. Download it or upload inside a ZIP/TAR.GZ/7Z archive.`,
+      recoveryHint: 'Inspect and original download remain available from control-plane storage.',
+    };
+  }
+
   return {
     location: 'control_plane',
     state: 'available',
@@ -284,11 +368,241 @@ export function inspectControlPlaneBackupOnDisk(
     actualChecksum,
     sizeMatches,
     checksumMatches,
-    restorable: false,
-    restoreBlockReason: isFormatRestorableOnAgent(bk.archiveFormat, bk.storagePath)
-      ? `This ${fmtLabel} archive is stored on the control plane (${cls.filename}), not on the VPS node. Export/upload it into the VPS server's .tm-backups/ folder (or configure shared object storage) before restoring via TM Node Agent.`
-      : `This ${fmtLabel} archive is stored on the control plane and cannot be extracted directly by TM Node Agent. Use Export -> Convert to ZIP or TAR.GZ first, then transfer to the VPS node.`,
-    recoveryHint: 'Inspect and multi-format Export are available from control-plane storage.',
+    restorable: true,
+    formatRestorable: true,
+    deliveryMode: nativeOnAgent ? 'control_plane_stream' : 'control_plane_convert_stream',
+    requiresConversion: !nativeOnAgent,
+    conversionTargetFormat: nativeOnAgent ? null : 'tar.gz',
+    minAgentVersion: MIN_AGENT_VERSION_FOR_CP_RESTORE,
+    recoveryHint: nativeOnAgent
+      ? `Stored securely on the control plane (${cls.filename}). TM Node Agent v${MIN_AGENT_VERSION_FOR_CP_RESTORE}+ downloads and verifies SHA-256 before restoring.`
+      : `Stored securely on the control plane (${cls.filename}). TM HOSTING automatically converts ${fmtLabel} → TAR.GZ safely on the server before delivering it to TM Node Agent v${MIN_AGENT_VERSION_FOR_CP_RESTORE}+.`,
+  };
+}
+
+export interface RestoreEligibilityCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  warning?: boolean;
+  detail: string;
+}
+
+export interface RestoreEligibilityResult {
+  eligible: boolean;
+  deliveryMode: BackupDeliveryMode;
+  requiresConversion: boolean;
+  conversionTargetFormat: 'tar.gz' | null;
+  minAgentVersion: string | null;
+  checks: RestoreEligibilityCheck[];
+  blockers: string[];
+  warnings: string[];
+  primaryReason: string | null;
+}
+
+export function evaluateBackupRestoreEligibility(input: {
+  backup: BackupRecordLike;
+  storageInfo: BackupStorageInfo;
+  nodeAssigned: boolean;
+  nodeStatus?: string | null;
+  nodeStatusLabel?: string | null;
+  agentVersion?: string | null;
+  serverStatus?: string | null;
+  activeRestoreOpId?: number | null;
+  archiveValidationError?: string | null;
+}): RestoreEligibilityResult {
+  const {
+    backup,
+    storageInfo,
+    nodeAssigned,
+    nodeStatus,
+    nodeStatusLabel,
+    agentVersion,
+    serverStatus,
+    activeRestoreOpId,
+    archiveValidationError,
+  } = input;
+
+  const checks: RestoreEligibilityCheck[] = [];
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+
+  const addCheck = (key: string, label: string, passed: boolean, detail: string, warning = false) => {
+    checks.push({ key, label, passed, detail, ...(warning ? { warning: true } : {}) });
+    if (!passed && !warning) blockers.push(detail);
+    if (warning) warnings.push(detail);
+  };
+
+  // 1. Backup record status
+  const statusNorm = String(backup.status || '').toLowerCase();
+  const statusOk = statusNorm === 'verified' || statusNorm === 'completed';
+  addCheck(
+    'record_status',
+    'Backup Status',
+    statusOk,
+    statusOk
+      ? `Backup status is ${statusNorm.toUpperCase()}.`
+      : `Backup status is "${statusNorm || 'unknown'}". Only verified or completed backups can be restored.`
+  );
+
+  // 2. Archive existence & storage safety
+  const storageOk = storageInfo.state === 'available' || storageInfo.state === 'remote_unverified';
+  addCheck(
+    'archive_storage',
+    'Archive Storage',
+    storageOk,
+    storageInfo.state === 'available'
+      ? `Verified archive exists in control-plane storage (${storageInfo.actualSizeBytes ?? backup.sizeBytes} bytes).`
+      : storageInfo.state === 'remote_unverified'
+        ? 'Archive is tracked on the remote VPS node (agent verifies existence on disk before restore).'
+        : storageInfo.restoreBlockReason || 'Backup archive is missing or failed storage safety checks.'
+  );
+
+  // 3. Size integrity
+  const sizeOk =
+    storageInfo.state === 'remote_unverified'
+      ? Number(backup.sizeBytes || 0) > 0
+      : storageInfo.sizeMatches !== false && Number(storageInfo.actualSizeBytes ?? backup.sizeBytes ?? 0) > 0;
+  addCheck(
+    'size_integrity',
+    'Size Integrity',
+    sizeOk,
+    sizeOk
+      ? storageInfo.state === 'remote_unverified'
+        ? `Expected size recorded (${backup.sizeBytes} bytes); agent verifies exact byte count before restore.`
+        : `Exact archive size confirmed (${storageInfo.actualSizeBytes ?? backup.sizeBytes} bytes).`
+      : storageInfo.restoreBlockReason || 'Archive size is missing or does not match the database record.'
+  );
+
+  // 4. SHA-256 integrity
+  const hasChecksum = isValidSha256Hex(backup.checksum);
+  const checksumOk =
+    storageInfo.checksumMatches !== false && (storageInfo.state === 'remote_unverified' ? true : hasChecksum || storageInfo.checksumMatches === null);
+  addCheck(
+    'checksum_integrity',
+    'SHA-256 Checksum',
+    checksumOk,
+    storageInfo.checksumMatches === true
+      ? `SHA-256 verified (${String(backup.checksum).slice(0, 12)}...).`
+      : storageInfo.checksumMatches === false
+        ? storageInfo.restoreBlockReason || 'SHA-256 checksum mismatch detected.'
+        : hasChecksum
+          ? `Expected SHA-256 recorded (${String(backup.checksum).slice(0, 12)}...); verified during preflight/restore.`
+          : 'No SHA-256 digest recorded yet; click Verify to record one before restoring.',
+    !checksumOk ? false : !hasChecksum
+  );
+
+  // 5. Archive safety validation (when preflight inspected contents)
+  if (archiveValidationError !== undefined) {
+    const safeOk = !archiveValidationError;
+    addCheck(
+      'archive_safety',
+      'Archive Entry Safety',
+      safeOk,
+      safeOk
+        ? 'No path traversal, symlinks, or decompression bombs detected.'
+        : archiveValidationError || 'Archive failed entry safety verification.'
+    );
+  }
+
+  // 6. Format compatibility & delivery mode
+  const deliveryMode: BackupDeliveryMode = storageInfo.deliveryMode || 'none';
+  const requiresConversion = Boolean(storageInfo.requiresConversion);
+  const conversionTargetFormat = storageInfo.conversionTargetFormat ?? null;
+  const formatOk = storageInfo.restorable && storageInfo.formatRestorable !== false;
+  const fmtUpper = String(backup.archiveFormat || 'unknown').toUpperCase();
+  addCheck(
+    'format_support',
+    'Format Compatibility',
+    formatOk,
+    formatOk
+      ? requiresConversion
+        ? `${fmtUpper} will be safely converted to ${(conversionTargetFormat || 'tar.gz').toUpperCase()} by the control plane before transfer to TM Node Agent.`
+        : deliveryMode === 'control_plane_stream'
+          ? `${fmtUpper} is natively supported and will be streamed securely from the control plane to TM Node Agent.`
+          : `${fmtUpper} is natively restorable from the VPS node volume.`
+      : storageInfo.restoreBlockReason || `Format "${fmtUpper}" cannot be restored automatically.`
+  );
+
+  // 7. Node assigned & online
+  addCheck(
+    'node_assigned',
+    'VPS Node Assigned',
+    nodeAssigned,
+    nodeAssigned
+      ? 'Server is assigned to a TM Node Agent VPS.'
+      : 'Assign this server to a registered TM Node Agent VPS before restoring.'
+  );
+
+  const nodeOnline = nodeAssigned && nodeStatus === 'online';
+  if (nodeAssigned) {
+    addCheck(
+      'node_online',
+      'VPS Node Online',
+      nodeOnline,
+      nodeOnline
+        ? `Assigned VPS node is online (Agent v${agentVersion || 'unknown'}).`
+        : `Assigned VPS node is currently ${nodeStatusLabel || nodeStatus || 'offline'}. Start TM Node Agent to restore.`
+    );
+  }
+
+  // 8. Agent version compatibility for control-plane archive streaming
+  const minAgentVersion =
+    deliveryMode === 'control_plane_stream' || deliveryMode === 'control_plane_convert_stream'
+      ? storageInfo.minAgentVersion || MIN_AGENT_VERSION_FOR_CP_RESTORE
+      : null;
+  if (minAgentVersion && nodeAssigned) {
+    const versionOk = compareSemverVersions(agentVersion, minAgentVersion) >= 0;
+    addCheck(
+      'agent_version',
+      'Agent Restore Support',
+      versionOk,
+      versionOk
+        ? `TM Node Agent v${agentVersion} supports direct control-plane archive restore.`
+        : `Direct restore of control-plane archives requires TM Node Agent v${minAgentVersion}+ (this VPS reports v${agentVersion || 'unknown'}). Upgrade TM Node Agent using the installer, or Export → Convert to TAR.GZ and place it in the server's .tm-backups/ folder.`
+    );
+  }
+
+  // 9. Server running warning (non-blocking — user explicitly warned and asked to confirm)
+  const isRunning = String(serverStatus || '').toLowerCase() === 'running';
+  if (isRunning) {
+    addCheck(
+      'server_state',
+      'Server Power State',
+      true,
+      'Server is currently running. Stop the Minecraft server before restoring to prevent world corruption.',
+      true
+    );
+  } else {
+    addCheck(
+      'server_state',
+      'Server Power State',
+      true,
+      `Server status is "${serverStatus || 'offline'}". Safe to restore.`
+    );
+  }
+
+  // 10. Duplicate active restore guard
+  const noActiveRestore = !activeRestoreOpId;
+  addCheck(
+    'active_restore',
+    'No Active Restore',
+    noActiveRestore,
+    noActiveRestore
+      ? 'No conflicting restore operation is currently queued or running.'
+      : `Restore operation #${activeRestoreOpId} is already in progress for this server. Wait for it to finish.`
+  );
+
+  return {
+    eligible: blockers.length === 0,
+    deliveryMode,
+    requiresConversion,
+    conversionTargetFormat,
+    minAgentVersion,
+    checks,
+    blockers,
+    warnings,
+    primaryReason: blockers[0] || null,
   };
 }
 

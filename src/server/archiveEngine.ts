@@ -658,10 +658,12 @@ async function runSevenZipOnFile(
   const mountDir = `/tm_in_${crypto.randomBytes(4).toString('hex')}`;
   sz.FS.mkdir(mountDir);
   sz.FS.mount(sz.NODEFS, { root: dir }, mountDir);
+  const prevExitCode = process.exitCode;
   try {
     const ret = sz.callMain(argsBuilder(`${mountDir}/${base}`));
     if (typeof ret === 'number') exitCode = ret;
   } finally {
+    process.exitCode = prevExitCode;
     try {
       sz.FS.unmount(mountDir);
       sz.FS.rmdir(mountDir);
@@ -1161,10 +1163,12 @@ export async function extractArchiveSafelyToDir(
     sz.FS.mkdir(outMount);
     sz.FS.mount(sz.NODEFS, { root: path.dirname(absFile) }, inMount);
     sz.FS.mount(sz.NODEFS, { root: absDest }, outMount);
+    const prevExitCode = process.exitCode;
     try {
       const ret = sz.callMain(['x', '-y', `-o${outMount}`, `${inMount}/${path.basename(absFile)}`]);
       if (typeof ret === 'number') exitCode = ret;
     } finally {
+      process.exitCode = prevExitCode;
       try {
         sz.FS.unmount(inMount);
         sz.FS.unmount(outMount);
@@ -1359,6 +1363,7 @@ export async function convertBackupForExport(
       sz.FS.mkdir(dstMount);
       sz.FS.mount(sz.NODEFS, { root: extractDir }, srcMount);
       sz.FS.mount(sz.NODEFS, { root: tmpWork }, dstMount);
+      const prevExitCode = process.exitCode;
       try {
         const archiveTypeFlag = targetFormat === 'zip' ? '-tzip' : '-t7z';
         const ret = sz.callMain([
@@ -1370,6 +1375,7 @@ export async function convertBackupForExport(
         ]);
         if (typeof ret === 'number') exitCode = ret;
       } finally {
+        process.exitCode = prevExitCode;
         try {
           sz.FS.unmount(srcMount);
           sz.FS.unmount(dstMount);

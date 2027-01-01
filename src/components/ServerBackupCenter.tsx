@@ -21,7 +21,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { BackupRecord } from '../types';
+import type { BackupRecord, BackupRestoreEligibility } from '../types';
 import { apiFetch, getAuthHeaders } from '../lib/api';
 import {
   DEFAULT_BACKUP_CHUNK_BYTES,
@@ -102,6 +102,41 @@ interface StorageHealthInfo {
   error?: string;
 }
 
+interface RestoreOpInfo {
+  id: number;
+  status: string;
+  exitCode?: number | null;
+  resultMessage?: string;
+  backupId?: number | null;
+  createdAt?: string;
+  startedAt?: string | null;
+  completedAt?: string | null;
+}
+
+interface RestorePreflightResponse extends BackupRestoreEligibility {
+  ok: boolean;
+  backup: BackupRecord;
+  storageInfo: NonNullable<BackupRecord['storageInfo']>;
+  serverStatus: string;
+  nodeInfo: {
+    id: number;
+    name: string;
+    effectiveStatus: string;
+    effectiveStatusLabel: string;
+    agentVersion: string;
+  } | null;
+  activeRestoreOp: RestoreOpInfo | null;
+  validation: BackupValidationSummary | null;
+}
+
+interface RestoreModalState {
+  backup: BackupRecord;
+  loading: boolean;
+  preflight: RestorePreflightResponse | null;
+  error?: string;
+  submitError?: string;
+}
+
 async function computeBlobSha256Hex(blob: Blob): Promise<string | null> {
   try {
     if (typeof crypto === 'undefined' || !crypto.subtle) return null;
@@ -173,6 +208,9 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const [persistentStorageConfigured, setPersistentStorageConfigured] = useState(false);
   const [storageHealth, setStorageHealth] = useState<StorageHealthInfo | null>(null);
   const [activeUploads, setActiveUploads] = useState<ResumableUploadInfo[]>([]);
+  const [activeRestoreOp, setActiveRestoreOp] = useState<RestoreOpInfo | null>(null);
+  const [latestRestoreOp, setLatestRestoreOp] = useState<RestoreOpInfo | null>(null);
+  const [dismissedRestoreOpId, setDismissedRestoreOpId] = useState<number | null>(null);
   const [retentionDays, setRetentionDays] = useState(14);
   const [loading, setLoading] = useState(true);
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
@@ -229,7 +267,8 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const [exportingKey, setExportingKey] = useState<string | null>(null);
 
   const [inspectState, setInspectState] = useState<InspectState | null>(null);
-  const [restoreTarget, setRestoreTarget] = useState<BackupRecord | null>(null);
+  const [restoreModal, setRestoreModal] = useState<RestoreModalState | null>(null);
+  const [confirmOverwriteChecked, setConfirmOverwriteChecked] = useState(false);
   const [createPreRestoreBackup, setCreatePreRestoreBackup] = useState(true);
   const [restoring, setRestoring] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<BackupRecord | null>(null);
@@ -272,6 +311,8 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         s3Configured: boolean;
         persistentStorageConfigured?: boolean;
         storageHealth?: StorageHealthInfo;
+        activeRestoreOp?: RestoreOpInfo | null;
+        latestRestoreOp?: RestoreOpInfo | null;
         activeUploads?: ResumableUploadInfo[];
         retentionDays: number;
         maxUploadBytes?: number;
@@ -282,6 +323,8 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
       setS3Configured(Boolean(data.s3Configured));
       setPersistentStorageConfigured(Boolean(data.persistentStorageConfigured));
       if (data.storageHealth) setStorageHealth(data.storageHealth);
+      setActiveRestoreOp(data.activeRestoreOp ?? null);
+      setLatestRestoreOp(data.latestRestoreOp ?? null);
       setActiveUploads(Array.isArray(data.activeUploads) ? data.activeUploads : []);
       setRetentionDays(data.retentionDays || 14);
       if (data.maxUploadBytes && data.maxUploadBytes > 0) setMaxUploadBytes(data.maxUploadBytes);
@@ -298,17 +341,20 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     void loadBackups();
   }, [loadCapabilities, loadBackups]);
 
-  // Auto-poll every 4s while any backup is actively queued or running on the node agent
+  // Auto-poll every 4s while any backup OR restore operation is actively queued or running on the node agent
   useEffect(() => {
-    const hasActive = backups.some((b) =>
+    const hasActiveBackup = backups.some((b) =>
       b.status === 'pending' || b.status === 'queued' || b.status === 'in_progress' || b.status === 'running'
     );
-    if (!hasActive) return;
+    const hasActiveRestore =
+      activeRestoreOp !== null &&
+      (activeRestoreOp.status === 'queued' || activeRestoreOp.status === 'dispatched');
+    if (!hasActiveBackup && !hasActiveRestore) return;
     const timer = window.setInterval(() => {
       void loadBackups();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [backups, loadBackups]);
+  }, [backups, activeRestoreOp, loadBackups]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -797,23 +843,48 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     }
   };
 
-  const handleConfirmRestore = async () => {
-    if (!restoreTarget) return;
-    setRestoring(true);
+  const handleOpenRestorePreflight = async (bk: BackupRecord) => {
+    setConfirmOverwriteChecked(false);
+    setCreatePreRestoreBackup(true);
+    setRestoreModal({ backup: bk, loading: true, preflight: null });
     try {
-      const res = await apiFetch<{ operationId: number; message: string }>(
-        `/api/servers/${serverId}/backups/${restoreTarget.id}/restore`,
+      const preflight = await apiFetch<RestorePreflightResponse>(
+        `/api/servers/${serverId}/backups/${bk.id}/restore-preflight`
+      );
+      setRestoreModal({ backup: bk, loading: false, preflight });
+    } catch (err) {
+      setRestoreModal({
+        backup: bk,
+        loading: false,
+        preflight: null,
+        error: err instanceof Error ? err.message : 'Failed to run restore preflight checks.',
+      });
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoreModal || !restoreModal.preflight?.eligible || !confirmOverwriteChecked || restoring) return;
+    const targetBk = restoreModal.backup;
+    setRestoring(true);
+    setRestoreModal((prev) => (prev ? { ...prev, submitError: undefined } : prev));
+    try {
+      const res = await apiFetch<{ ok: boolean; operationId: number; message: string }>(
+        `/api/servers/${serverId}/backups/${targetBk.id}/restore`,
         {
           method: 'POST',
           body: JSON.stringify({ confirmOverwrite: true, createPreRestoreBackup }),
         }
       );
-      setRestoreTarget(null);
+      setDismissedRestoreOpId(null);
+      setRestoreModal(null);
+      setConfirmOverwriteChecked(false);
       setCreatePreRestoreBackup(true);
       await loadBackups();
       notify('Restore queued', res.message || `Operation #${res.operationId} queued.`, 'success');
     } catch (err) {
-      notify('Restore failed', err instanceof Error ? err.message : 'Error', 'error');
+      const msg = err instanceof Error ? err.message : 'Failed to queue restore operation.';
+      setRestoreModal((prev) => (prev ? { ...prev, submitError: msg } : prev));
+      notify('Restore blocked', msg, 'error');
     } finally {
       setRestoring(false);
     }
@@ -864,6 +935,54 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
             Control-plane imports use default local storage (<span className="font-mono">data/backups</span>). Set{' '}
             <span className="font-mono">BACKUP_STORAGE_DIR</span> to a persistent mounted volume (or configure S3) so imported archives survive restarts and redeploys. VPS snapshots remain safely on the node.
           </p>
+        </div>
+      )}
+
+      {latestRestoreOp && latestRestoreOp.id !== dismissedRestoreOpId && (
+        <div
+          role={latestRestoreOp.status === 'failed' ? 'alert' : 'status'}
+          className={`flex items-start justify-between gap-2 rounded-xl border p-3 text-xs ${
+            latestRestoreOp.status === 'queued' || latestRestoreOp.status === 'dispatched'
+              ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+              : latestRestoreOp.status === 'completed'
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+                : 'border-rose-500/35 bg-rose-500/10 text-rose-900 dark:text-rose-200'
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            {latestRestoreOp.status === 'queued' || latestRestoreOp.status === 'dispatched' ? (
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-amber-500" />
+            ) : latestRestoreOp.status === 'completed' ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+            ) : (
+              <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+            )}
+            <div>
+              <p className="font-semibold">
+                Restore Operation #{latestRestoreOp.id} —{' '}
+                {latestRestoreOp.status === 'queued'
+                  ? 'Queued for TM Node Agent'
+                  : latestRestoreOp.status === 'dispatched'
+                    ? 'Running on VPS (downloading, verifying & extracting)…'
+                    : latestRestoreOp.status === 'completed'
+                      ? 'Completed Successfully'
+                      : 'Failed'}
+              </p>
+              {latestRestoreOp.resultMessage && (
+                <p className="mt-0.5 text-[11px] leading-relaxed">{latestRestoreOp.resultMessage}</p>
+              )}
+            </div>
+          </div>
+          {latestRestoreOp.status !== 'queued' && latestRestoreOp.status !== 'dispatched' && (
+            <button
+              type="button"
+              onClick={() => setDismissedRestoreOpId(latestRestoreOp.id)}
+              aria-label="Dismiss restore status"
+              className="rounded p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       )}
 
@@ -1411,14 +1530,22 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                     {bk.errorMessage && (
                       <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-300">{bk.errorMessage}</p>
                     )}
-                    {bk.storageInfo && bk.storageInfo.state !== 'available' && bk.storageInfo.state !== 'remote_unverified' && bk.storageInfo.restoreBlockReason && (
+                    {bk.storageInfo && bk.storageInfo.state !== 'available' && bk.storageInfo.state !== 'remote_unverified' && bk.storageInfo.restoreBlockReason ? (
                       <div className="mt-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
                         <p className="font-medium">{bk.storageInfo.restoreBlockReason}</p>
                         {bk.storageInfo.recoveryHint && (
                           <p className="mt-0.5 text-[10px] opacity-90">{bk.storageInfo.recoveryHint}</p>
                         )}
                       </div>
-                    )}
+                    ) : bk.restoreEligibility && !bk.restoreEligibility.eligible && bk.restoreEligibility.primaryReason ? (
+                      <div className="mt-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                        <p className="font-medium">Restore needs attention: {bk.restoreEligibility.primaryReason}</p>
+                      </div>
+                    ) : bk.restoreEligibility?.requiresConversion ? (
+                      <p className="mt-1 text-[10px] text-sky-700 dark:text-sky-300">
+                        Restore ready: control plane converts {getFormatBadgeLabel(bk.archiveFormat)} → TAR.GZ safely before transferring to TM Node Agent.
+                      </p>
+                    ) : null}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1511,13 +1638,26 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                     </button>
                     <button
                       type="button"
-                      disabled={bk.storageInfo?.restorable === false}
-                      title={bk.storageInfo?.restorable === false ? bk.storageInfo.restoreBlockReason : 'Restore backup onto VPS node'}
-                      onClick={() => setRestoreTarget(bk)}
+                      disabled={restoring}
+                      title={
+                        bk.restoreEligibility && !bk.restoreEligibility.eligible
+                          ? bk.restoreEligibility.primaryReason || 'Click to view restore requirements'
+                          : 'Run preflight checks and restore backup onto VPS node'
+                      }
+                      onClick={() => void handleOpenRestorePreflight(bk)}
                       aria-label={`Restore backup ${bk.name}`}
-                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-200"
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                        bk.restoreEligibility?.eligible === false
+                          ? 'border-slate-300 bg-slate-200/70 text-slate-700 hover:bg-slate-200 dark:border-white/15 dark:bg-white/5 dark:text-slate-300 dark:hover:bg-white/10'
+                          : 'border-amber-500/35 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-200'
+                      }`}
                     >
-                      <RotateCcw className="h-3 w-3" /> Restore
+                      {bk.restoreEligibility?.eligible === false ? (
+                        <AlertTriangle className="h-3 w-3 text-amber-500" />
+                      ) : (
+                        <RotateCcw className="h-3 w-3" />
+                      )}
+                      Restore
                     </button>
                     <button
                       type="button"
@@ -1652,43 +1792,247 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         </div>
       )}
 
-      {/* Restore Confirmation Dialog */}
-      {restoreTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-slate-950 p-5 shadow-2xl">
-            <h3 className="text-base font-semibold text-white">Confirm Backup Restore</h3>
-            <p className="mt-2 text-xs text-slate-300">
-              Restoring <strong>&quot;{restoreTarget.name}&quot;</strong> ({getFormatBadgeLabel(restoreTarget.archiveFormat)},{' '}
-              {restoreTarget.scope}) will overwrite matching files inside this server&apos;s volume on the VPS node.
-              Ensure the server is stopped before restoring. Uploaded scripts are never executed automatically.
-            </p>
-            <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-100">
-              <input
-                type="checkbox"
-                checked={createPreRestoreBackup}
-                onChange={(e) => setCreatePreRestoreBackup(e.target.checked)}
-                className="mt-0.5 h-4 w-4 accent-emerald-500"
-              />
-              <span>
-                <strong className="block font-semibold text-emerald-300">Create automatic pre-restore safety backup</strong>
-                <span className="text-[11px] text-slate-300">
-                  Snapshots current server files before overwriting. Restore aborts safely if this snapshot fails.
-                </span>
-              </span>
-            </label>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRestoreTarget(null)}
-                className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5"
-              >
-                Cancel
-              </button>
+      {/* Restore Preflight & Confirmation Dialog */}
+      {restoreModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-amber-500/40 bg-slate-950 p-5 text-white shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-white">Restore Backup Preflight</h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  {restoreModal.backup.name} ({getFormatBadgeLabel(restoreModal.backup.archiveFormat)} ·{' '}
+                  {formatBytes(restoreModal.backup.sizeBytes)} · {restoreModal.backup.scope})
+                </p>
+              </div>
               <button
                 type="button"
                 disabled={restoring}
+                onClick={() => setRestoreModal(null)}
+                aria-label="Close restore dialog"
+                className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {restoreModal.loading ? (
+              <div className="flex items-center gap-2.5 py-10 text-xs text-slate-300">
+                <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                Verifying archive existence, size, SHA-256, entry safety, and VPS node readiness…
+              </div>
+            ) : restoreModal.error ? (
+              <div className="mt-4 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                <p className="font-semibold">Preflight check failed</p>
+                <p className="mt-1">{restoreModal.error}</p>
+              </div>
+            ) : restoreModal.preflight ? (
+              <div className="mt-4 space-y-3 text-xs">
+                {/* Summary Banner */}
+                <div
+                  className={`flex items-start gap-2 rounded-xl border p-3 ${
+                    restoreModal.preflight.eligible
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-100'
+                      : 'border-rose-500/35 bg-rose-500/10 text-rose-100'
+                  }`}
+                >
+                  {restoreModal.preflight.eligible ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  )}
+                  <div>
+                    <p className="font-semibold">
+                      {restoreModal.preflight.eligible
+                        ? 'All safety checks passed — ready to restore'
+                        : `Restore blocked (${restoreModal.preflight.blockers.length} requirement${restoreModal.preflight.blockers.length === 1 ? '' : 's'} not met)`}
+                    </p>
+                    {restoreModal.preflight.requiresConversion && (
+                      <p className="mt-0.5 text-[11px] opacity-90">
+                        {getFormatBadgeLabel(restoreModal.backup.archiveFormat)} archive will be safely converted to{' '}
+                        <strong>TAR.GZ</strong> on the control plane before transfer to TM Node Agent.
+                      </p>
+                    )}
+                    {!restoreModal.preflight.eligible && restoreModal.preflight.primaryReason && (
+                      <p className="mt-0.5 text-[11px] opacity-95">{restoreModal.preflight.primaryReason}</p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Preflight Checklist */}
+                <div className="space-y-1.5 rounded-xl border border-white/10 bg-white/5 p-3">
+                  <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    Verification Checklist
+                  </p>
+                  {restoreModal.preflight.checks.map((chk) => (
+                    <div key={chk.key} className="flex items-start gap-2 text-[11px]">
+                      {!chk.passed ? (
+                        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                      ) : chk.warning ? (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      ) : (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      )}
+                      <div>
+                        <span className="font-semibold text-slate-200">{chk.label}: </span>
+                        <span className={!chk.passed ? 'text-rose-200' : chk.warning ? 'text-amber-200' : 'text-slate-300'}>
+                          {chk.detail}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* What Will Be Replaced Preview */}
+                {restoreModal.preflight.validation && (
+                  <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                        <Database className="h-3.5 w-3.5 text-sky-400" /> Contents That Will Replace Matching Files
+                      </p>
+                      <span className="text-[10px] text-slate-400">
+                        {restoreModal.preflight.validation.entryCount ?? 0} entries ·{' '}
+                        {formatBytes(restoreModal.preflight.validation.totalUncompressedBytes ?? 0)} uncompressed
+                      </span>
+                    </div>
+                    {restoreModal.preflight.validation.minecraftContents && (
+                      <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+                        {restoreModal.preflight.validation.minecraftContents.worlds.length > 0 && (
+                          <span className="rounded border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+                            Worlds: {restoreModal.preflight.validation.minecraftContents.worlds.join(', ')}
+                          </span>
+                        )}
+                        {restoreModal.preflight.validation.minecraftContents.hasPlugins && (
+                          <span className="rounded border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-sky-300">
+                            Plugins
+                          </span>
+                        )}
+                        {restoreModal.preflight.validation.minecraftContents.hasMods && (
+                          <span className="rounded border border-violet-500/30 bg-violet-500/15 px-2 py-0.5 text-violet-300">
+                            Mods
+                          </span>
+                        )}
+                        {restoreModal.preflight.validation.minecraftContents.hasConfigs && (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-amber-300">
+                            Configs
+                          </span>
+                        )}
+                        {restoreModal.preflight.validation.minecraftContents.hasDatabases && (
+                          <span className="rounded border border-teal-500/30 bg-teal-500/15 px-2 py-0.5 text-teal-300">
+                            Databases
+                          </span>
+                        )}
+                        {restoreModal.preflight.validation.minecraftContents.hasServerJar && (
+                          <span className="rounded border border-white/20 bg-white/10 px-2 py-0.5 text-white">
+                            server.jar
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {restoreModal.preflight.validation.sampleEntries &&
+                      restoreModal.preflight.validation.sampleEntries.length > 0 && (
+                        <div className="mt-2 max-h-28 space-y-0.5 overflow-y-auto rounded-lg bg-black/40 p-2 font-mono text-[10px] text-slate-300">
+                          {restoreModal.preflight.validation.sampleEntries.slice(0, 20).map((entry, idx) => (
+                            <div key={idx} className="truncate">
+                              {entry}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                {/* Agent Upgrade Helpful Action when blocked by older agent */}
+                {!restoreModal.preflight.eligible &&
+                  restoreModal.preflight.checks.some((c) => c.key === 'agent_version' && !c.passed) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-[11px] text-sky-100">
+                      <span>
+                        Need to restore right away before upgrading TM Node Agent? Export a ready-to-upload TAR.GZ copy:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownload(restoreModal.backup, 'tar.gz')}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                      >
+                        <Download className="h-3 w-3" /> Export TAR.GZ
+                      </button>
+                    </div>
+                  )}
+
+                {/* Safety Snapshot & Explicit Confirmation Controls */}
+                {restoreModal.preflight.eligible && (
+                  <div className="space-y-2">
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-100">
+                      <input
+                        type="checkbox"
+                        checked={createPreRestoreBackup}
+                        onChange={(e) => setCreatePreRestoreBackup(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-emerald-500"
+                      />
+                      <span>
+                        <strong className="block font-semibold text-emerald-300">
+                          Create automatic pre-restore safety backup
+                        </strong>
+                        <span className="text-[11px] text-slate-300">
+                          Snapshots current server files before overwriting. Restore aborts safely if this snapshot fails.
+                        </span>
+                      </span>
+                    </label>
+
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-100">
+                      <input
+                        type="checkbox"
+                        checked={confirmOverwriteChecked}
+                        onChange={(e) => setConfirmOverwriteChecked(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-amber-500"
+                      />
+                      <span>
+                        <strong className="block font-semibold text-amber-300">
+                          I confirm matching files in this server will be replaced
+                        </strong>
+                        <span className="text-[11px] text-slate-300">
+                          Ensure your Minecraft server is stopped. Uploaded scripts are never executed automatically.
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                {restoreModal.submitError && (
+                  <div role="alert" className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-[11px] text-rose-200">
+                    {restoreModal.submitError}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              {restoreModal.preflight && !restoreModal.preflight.eligible && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenRestorePreflight(restoreModal.backup)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> Re-check
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => setRestoreModal(null)}
+                className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 disabled:opacity-40"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={
+                  restoring ||
+                  restoreModal.loading ||
+                  !restoreModal.preflight?.eligible ||
+                  !confirmOverwriteChecked
+                }
                 onClick={() => void handleConfirmRestore()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {restoring && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 Confirm &amp; Restore

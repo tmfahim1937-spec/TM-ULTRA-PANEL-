@@ -219,6 +219,26 @@ export interface AuditLogRecord {
   createdAt: string;
 }
 
+export interface BackupRestoreCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  warning?: boolean;
+  detail: string;
+}
+
+export interface BackupRestoreEligibility {
+  eligible: boolean;
+  deliveryMode: 'vps_local' | 'control_plane_stream' | 'control_plane_convert_stream' | 'none';
+  requiresConversion: boolean;
+  conversionTargetFormat: 'tar.gz' | null;
+  minAgentVersion: string | null;
+  checks: BackupRestoreCheck[];
+  blockers: string[];
+  warnings: string[];
+  primaryReason: string | null;
+}
+
 export interface BackupRecord {
   id: number;
   serverId: number;
@@ -252,9 +272,15 @@ export interface BackupRecord {
     sizeMatches?: boolean | null;
     checksumMatches?: boolean | null;
     restorable: boolean;
+    formatRestorable?: boolean;
+    deliveryMode?: 'vps_local' | 'control_plane_stream' | 'control_plane_convert_stream' | 'none';
+    requiresConversion?: boolean;
+    conversionTargetFormat?: 'tar.gz' | null;
+    minAgentVersion?: string | null;
     restoreBlockReason?: string;
     recoveryHint?: string;
   };
+  restoreEligibility?: BackupRestoreEligibility;
 }
 
 export interface DatabaseRecord {

@@ -8,9 +8,12 @@ import {
   appendVerifiedUploadChunk,
   checkBackupStorageHealth,
   classifyBackupStoragePath,
+  compareSemverVersions,
+  evaluateBackupRestoreEligibility,
   findMatchingResumableSession,
   getBackupStorageRoot,
   inspectControlPlaneBackupOnDisk,
+  isValidRestoreDownloadPath,
   listResumableUploadSessions,
   persistBackupFileAtomically,
   reconcileUploadSessionOnDisk,
@@ -107,8 +110,12 @@ describe('backupStorage helpers', () => {
       assert.equal(avail7z.state, 'available');
       assert.equal(avail7z.sizeMatches, true);
       assert.equal(avail7z.checksumMatches, true);
-      assert.equal(avail7z.restorable, false);
-      assert.match(avail7z.restoreBlockReason || '', /Convert to ZIP or TAR\.GZ/);
+      assert.equal(avail7z.restorable, true);
+      assert.equal(avail7z.deliveryMode, 'control_plane_convert_stream');
+      assert.equal(avail7z.requiresConversion, true);
+      assert.equal(avail7z.conversionTargetFormat, 'tar.gz');
+      assert.equal(avail7z.minAgentVersion, '1.1.6');
+      assert.match(avail7z.recoveryHint || '', /TAR\.GZ/);
     });
   });
 
@@ -380,6 +387,90 @@ describe('backupStorage helpers', () => {
       assert.equal(persisted.sizeBytes, totalSize);
       assert.equal(persisted.checksum, expectedTotalSha);
       assert.equal(fs.lstatSync(destPath).mode & 0o777, 0o600);
+    });
+  });
+
+  it('validates semver comparisons, strict restore download paths, and full restore eligibility rules', () => {
+    assert.equal(compareSemverVersions('1.1.6', '1.1.6'), 0);
+    assert.equal(compareSemverVersions('1.1.5', '1.1.6'), -1);
+    assert.equal(compareSemverVersions('v1.2.0', '1.1.6'), 1);
+    assert.equal(compareSemverVersions('', '1.1.6'), -1);
+
+    assert.equal(isValidRestoreDownloadPath('/api/agent/operations/42/restore-archive'), true);
+    assert.equal(isValidRestoreDownloadPath('https://evil.example/api/agent/operations/42/restore-archive'), false);
+    assert.equal(isValidRestoreDownloadPath('/api/agent/operations/../42/restore-archive'), false);
+    assert.equal(isValidRestoreDownloadPath('/api/servers/6/backups/1/download'), false);
+
+    withTempDir((root) => {
+      const srvDir = path.join(root, 'srv-6');
+      fs.mkdirSync(srvDir, { recursive: true, mode: 0o700 });
+      const payload = Buffer.from('7z\xbc\xaf\x27\x1cMOCK7Z');
+      const sha = crypto.createHash('sha256').update(payload).digest('hex');
+      const fname = `backup-21-${sha.slice(0, 12)}.7z`;
+      fs.writeFileSync(path.join(srvDir, fname), payload, { mode: 0o600 });
+
+      const bk = {
+        id: 21,
+        serverId: 6,
+        name: 'New Folder',
+        sizeBytes: payload.length,
+        checksum: sha,
+        storagePath: `local:${fname}`,
+        archiveFormat: '7z',
+        sourceType: 'import',
+        status: 'verified',
+      };
+      const storageInfo = inspectControlPlaneBackupOnDisk(bk, root, { computeChecksum: true });
+
+      // Blocked when agent is older than 1.1.6
+      const oldAgent = evaluateBackupRestoreEligibility({
+        backup: bk,
+        storageInfo,
+        nodeAssigned: true,
+        nodeStatus: 'online',
+        agentVersion: '1.1.5',
+        serverStatus: 'offline',
+      });
+      assert.equal(oldAgent.eligible, false);
+      assert.match(oldAgent.primaryReason || '', /1\.1\.6/);
+
+      // Eligible when node is online on 1.1.6+ (and warns if server is running)
+      const okRunning = evaluateBackupRestoreEligibility({
+        backup: bk,
+        storageInfo,
+        nodeAssigned: true,
+        nodeStatus: 'online',
+        agentVersion: '1.1.6',
+        serverStatus: 'running',
+        archiveValidationError: null,
+      });
+      assert.equal(okRunning.eligible, true);
+      assert.equal(okRunning.requiresConversion, true);
+      assert.equal(okRunning.conversionTargetFormat, 'tar.gz');
+      assert.ok(okRunning.warnings.some((w) => /running/i.test(w)));
+
+      // Blocked when another restore is already in progress
+      const dupOp = evaluateBackupRestoreEligibility({
+        backup: bk,
+        storageInfo,
+        nodeAssigned: true,
+        nodeStatus: 'online',
+        agentVersion: '1.1.6',
+        serverStatus: 'offline',
+        activeRestoreOpId: 88,
+      });
+      assert.equal(dupOp.eligible, false);
+      assert.match(dupOp.primaryReason || '', /#88/);
+
+      // Single-file .gz stored locally is honestly blocked
+      const gzData = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]);
+      const gzSha = crypto.createHash('sha256').update(gzData).digest('hex');
+      const gzName = `backup-22-${gzSha.slice(0, 12)}.gz`;
+      fs.writeFileSync(path.join(srvDir, gzName), gzData, { mode: 0o600 });
+      const gzBk = { ...bk, id: 22, archiveFormat: 'gz', storagePath: `local:${gzName}`, sizeBytes: gzData.length, checksum: gzSha };
+      const gzInfo = inspectControlPlaneBackupOnDisk(gzBk, root, { computeChecksum: true });
+      assert.equal(gzInfo.restorable, false);
+      assert.match(gzInfo.restoreBlockReason || '', /Single-file/i);
     });
   });
 });

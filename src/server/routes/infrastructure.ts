@@ -41,6 +41,14 @@ import {
   validatePortAllocation,
 } from '../../utils/controlPlane.ts';
 import { getRequiredJavaVersion } from '../../utils/minecraft.ts';
+import { FORMAT_BY_ID, getFormatSpec, type ArchiveFormatId } from '../../utils/archiveFormats.ts';
+import {
+  getBackupStorageRoot,
+  inspectControlPlaneBackupOnDisk,
+  isValidSha256Hex,
+  resolveSafeControlPlaneBackupFile,
+} from '../../utils/backupStorage.ts';
+import { convertBackupForExport, sha256File, validateArchiveFile } from '../archiveEngine.ts';
 
 export const infraRouter = express.Router();
 
@@ -1506,6 +1514,147 @@ infraRouter.post('/agent/operations/:id/result', requireAgentAuth, async (req: A
   }
 
   res.json({ ok: true });
+});
+
+infraRouter.get('/agent/operations/:id/restore-archive', requireAgentAuth, async (req: AgentRequest, res) => {
+  const opId = parseInt(String(req.params['id']), 10);
+  if (!Number.isInteger(opId) || opId <= 0) {
+    res.status(400).json({ error: 'Invalid operation ID.' });
+    return;
+  }
+
+  const node = req.agentNode!;
+  const [op] = await db
+    .select()
+    .from(nodeOperations)
+    .where(and(eq(nodeOperations.id, opId), eq(nodeOperations.nodeId, node.id)))
+    .limit(1);
+  if (!op) {
+    res.status(404).json({ error: 'Operation not found for this node.' });
+    return;
+  }
+  if (op.operationType !== 'backup.restore' || !op.serverId) {
+    res.status(400).json({ error: 'Operation is not a valid server backup.restore operation.' });
+    return;
+  }
+  if (op.status !== 'dispatched') {
+    res.status(409).json({ error: `Restore archive is only downloadable while operation is dispatched (current status: ${op.status}).` });
+    return;
+  }
+
+  const payload = (op.payload || {}) as Record<string, unknown>;
+  if (payload['archiveSource'] !== 'control_plane') {
+    res.status(400).json({ error: 'This restore operation does not use control-plane archive delivery.' });
+    return;
+  }
+  const backupId = Number(payload['backupId'] || 0);
+  if (!Number.isInteger(backupId) || backupId <= 0) {
+    res.status(400).json({ error: 'Restore operation is missing a valid backupId.' });
+    return;
+  }
+
+  const [bk] = await db
+    .select()
+    .from(backups)
+    .where(and(eq(backups.id, backupId), eq(backups.serverId, op.serverId)))
+    .limit(1);
+  if (!bk) {
+    res.status(404).json({ error: 'Backup record not found for this server.' });
+    return;
+  }
+
+  const storageRoot = getBackupStorageRoot();
+  const storageInfo = inspectControlPlaneBackupOnDisk(bk, storageRoot, { computeChecksum: true });
+  const sourcePath = resolveSafeControlPlaneBackupFile(op.serverId, bk.storagePath, storageRoot);
+  if (!sourcePath || storageInfo.state !== 'available' || !storageInfo.fileExists) {
+    res.status(storageInfo.state === 'missing' ? 404 : 409).json({
+      error: storageInfo.restoreBlockReason || 'Backup archive is unavailable or failed integrity verification.',
+    });
+    return;
+  }
+
+  const expectedChecksum = typeof payload['expectedChecksum'] === 'string' ? payload['expectedChecksum'].trim().toLowerCase() : '';
+  if (expectedChecksum && isValidSha256Hex(expectedChecksum)) {
+    const actualSourceSha = (storageInfo.actualChecksum || '').trim().toLowerCase();
+    if (!actualSourceSha || actualSourceSha !== expectedChecksum) {
+      res.status(409).json({ error: 'Backup archive SHA-256 no longer matches the queued restore checksum.' });
+      return;
+    }
+  }
+  const expectedSize = Number(payload['expectedSizeBytes'] || 0);
+  if (Number.isInteger(expectedSize) && expectedSize > 0 && storageInfo.actualSizeBytes !== expectedSize) {
+    res.status(409).json({ error: 'Backup archive size no longer matches the queued restore size.' });
+    return;
+  }
+
+  const validation = await validateArchiveFile(sourcePath, { originalFilename: `${bk.name}.${bk.archiveFormat}` });
+  if (!validation.valid || !validation.format) {
+    res.status(409).json({ error: validation.error || 'Archive failed safety validation before delivery.' });
+    return;
+  }
+
+  const sourceFormat = validation.format as ArchiveFormatId;
+  const requestedDeliveryFormat = String(payload['archiveFormat'] || sourceFormat).toLowerCase();
+  const needsConversion = requestedDeliveryFormat !== sourceFormat || Boolean(payload['requiresConversion']);
+
+  try {
+    if (needsConversion) {
+      const converted = await convertBackupForExport(
+        sourcePath,
+        sourceFormat,
+        'tar.gz',
+        `${bk.name}${FORMAT_BY_ID[sourceFormat]?.primaryExt || ''}`
+      );
+      let cleaned = false;
+      const cleanupOnce = () => {
+        if (cleaned) return;
+        cleaned = true;
+        converted.cleanup();
+      };
+      try {
+        const outStat = fs.lstatSync(converted.outputPath);
+        const deliverySha = await sha256File(converted.outputPath);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', converted.mimeType);
+        res.setHeader('Content-Length', String(outStat.size));
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-TM-Archive-Format', 'tar.gz');
+        res.setHeader('X-TM-Archive-Size', String(outStat.size));
+        res.setHeader('X-TM-Archive-SHA256', deliverySha);
+        res.setHeader('X-TM-Converted-From', sourceFormat);
+        const rs = fs.createReadStream(converted.outputPath);
+        rs.on('close', cleanupOnce);
+        rs.on('error', () => {
+          cleanupOnce();
+          if (!res.headersSent) res.status(500).end();
+        });
+        res.on('close', cleanupOnce);
+        rs.pipe(res);
+      } catch (err) {
+        cleanupOnce();
+        throw err;
+      }
+      return;
+    }
+
+    const spec = getFormatSpec(sourceFormat) || FORMAT_BY_ID.zip;
+    const outStat = fs.lstatSync(sourcePath);
+    const deliverySha = storageInfo.actualChecksum || (await sha256File(sourcePath));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', spec.mimeType);
+    res.setHeader('Content-Length', String(outStat.size));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-TM-Archive-Format', spec.id);
+    res.setHeader('X-TM-Archive-Size', String(outStat.size));
+    res.setHeader('X-TM-Archive-SHA256', deliverySha);
+    fs.createReadStream(sourcePath).pipe(res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to prepare backup archive for delivery.',
+      });
+    }
+  }
 });
 
 infraRouter.post('/agent/console-stream', requireAgentAuth, async (req: AgentRequest, res) => {

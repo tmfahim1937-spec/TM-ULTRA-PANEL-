@@ -2445,3 +2445,148 @@ test('v1.1.5: backup.restore verifies existence, non-symlink, size, SHA-256, and
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v1.1.6: backup.restore streams control-plane archive securely, blocks SSRF/bad SHA-256, snapshots before overwrite, and cleans temp file', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-v116-cp-restore-'));
+  try {
+    const srvDir = path.join(tmpRoot, 'tm-srv-6');
+    const bkDir = path.join(srvDir, '.tm-backups');
+    fs.mkdirSync(path.join(srvDir, 'world'), { recursive: true });
+    fs.mkdirSync(bkDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(srvDir, 'server.properties'), 'motd=OldServer\n');
+
+    const { gzipSync } = await import('node:zlib');
+    const tarBuf = buildUstarTarBuffer([
+      { name: 'server.properties', content: 'motd=RestoredFromCP7Z\n' },
+      { name: 'world/level.dat', content: 'NEW_WORLD_LEVEL_DAT' },
+    ]);
+    const gzBuf = gzipSync(tarBuf);
+    const gzSha = crypto.createHash('sha256').update(gzBuf).digest('hex');
+
+    // 1. Reject SSRF / invalid downloadPath without calling fetch
+    let fetchCalled = false;
+    const ssrfRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 21,
+          archiveSource: 'control_plane',
+          downloadPath: 'https://evil.example/steal.tar.gz',
+          archiveFormat: 'tar.gz',
+          sourceArchiveFormat: '7z',
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 910,
+        },
+      },
+      {
+        serversRoot: tmpRoot,
+        skipOwnership: true,
+        panelUrl: 'https://panel.tmhosting.test',
+        authHeaders: { Authorization: 'Bearer tm_node_test' },
+        fetchImpl: async () => {
+          fetchCalled = true;
+          throw new Error('fetch must not be called for invalid downloadPath');
+        },
+      }
+    );
+    assert.equal(ssrfRes.status, 'failed');
+    assert.equal(ssrfRes.exitCode, 400);
+    assert.equal(fetchCalled, false);
+
+    // 2. Reject SHA-256 mismatch BEFORE creating pre-restore snapshot and clean up temp download
+    const badShaRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 21,
+          archiveSource: 'control_plane',
+          downloadPath: '/api/agent/operations/77/restore-archive',
+          archiveFormat: 'tar.gz',
+          sourceArchiveFormat: '7z',
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 911,
+        },
+      },
+      {
+        serversRoot: tmpRoot,
+        skipOwnership: true,
+        panelUrl: 'https://panel.tmhosting.test',
+        authHeaders: { Authorization: 'Bearer tm_node_test' },
+        fetchImpl: async () =>
+          new Response(gzBuf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/gzip',
+              'x-tm-archive-format': 'tar.gz',
+              'x-tm-archive-size': String(gzBuf.length),
+              'x-tm-archive-sha256': '0'.repeat(64),
+              'x-tm-converted-from': '7z',
+            },
+          }),
+      }
+    );
+    assert.equal(badShaRes.status, 'failed');
+    assert.equal(badShaRes.exitCode, 409);
+    assert.match(badShaRes.resultMessage, /SHA-256 mismatch/i);
+    assert.equal(fs.readdirSync(bkDir).length, 0, 'temp download must be deleted and no snapshot created');
+    assert.equal(fs.readFileSync(path.join(srvDir, 'server.properties'), 'utf8'), 'motd=OldServer\n');
+
+    // 3. Successful control-plane converted 7z -> tar.gz restore with auth header, SHA-256 check, pre-restore snapshot, and temp cleanup
+    let capturedAuth = '';
+    const okRes = await executeOperation(
+      {
+        operationType: 'backup.restore',
+        serverId: 6,
+        payload: {
+          serverId: 6,
+          backupId: 21,
+          archiveSource: 'control_plane',
+          downloadPath: '/api/agent/operations/78/restore-archive',
+          archiveFormat: 'tar.gz',
+          sourceArchiveFormat: '7z',
+          expectedSizeBytes: 123456, // original 7z size differs from converted tar.gz size
+          expectedChecksum: 'a'.repeat(64), // original 7z sha differs from converted tar.gz sha
+          createPreRestoreBackup: true,
+          preRestoreBackupId: 912,
+        },
+      },
+      {
+        serversRoot: tmpRoot,
+        skipOwnership: true,
+        panelUrl: 'https://panel.tmhosting.test',
+        authHeaders: { Authorization: 'Bearer tm_node_verified_token' },
+        fetchImpl: async (url, init) => {
+          assert.equal(url, 'https://panel.tmhosting.test/api/agent/operations/78/restore-archive');
+          assert.equal(init.redirect, 'error');
+          capturedAuth = init.headers.Authorization;
+          return new Response(gzBuf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/gzip',
+              'x-tm-archive-format': 'tar.gz',
+              'x-tm-archive-size': String(gzBuf.length),
+              'x-tm-archive-sha256': gzSha,
+              'x-tm-converted-from': '7z',
+            },
+          });
+        },
+      }
+    );
+    assert.equal(capturedAuth, 'Bearer tm_node_verified_token');
+    assert.equal(okRes.status, 'completed', okRes.resultMessage);
+    assert.equal(okRes.meta.backupId, 21);
+    assert.equal(okRes.meta.restoredFiles, 2);
+    assert.equal(okRes.meta.preRestoreBackupId, 912);
+    assert.equal(fs.readFileSync(path.join(srvDir, 'server.properties'), 'utf8'), 'motd=RestoredFromCP7Z\n');
+    assert.equal(fs.readFileSync(path.join(srvDir, 'world', 'level.dat'), 'utf8'), 'NEW_WORLD_LEVEL_DAT');
+    const leftoverFiles = fs.readdirSync(bkDir);
+    assert.equal(leftoverFiles.some((f) => f.startsWith('.restore-dl-')), false, 'temp download must be cleaned up');
+    assert.equal(leftoverFiles.some((f) => f.includes('912')), true, 'pre-restore safety snapshot must exist');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
