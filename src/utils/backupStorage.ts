@@ -414,3 +414,348 @@ export function scanServerBackupDirectory(
   const unlinkedFiles = files.filter((f) => !referencedStoragePaths.has(f.storagePath));
   return { exists: true, serverDir, files, unlinkedFiles };
 }
+
+export interface BackupStorageHealth {
+  persistentStorageConfigured: boolean;
+  writable: boolean;
+  freeBytes: number | null;
+  error?: string;
+}
+
+export function checkBackupStorageHealth(
+  storageRoot: string = getBackupStorageRoot(),
+  isCustomConfigured: boolean = Boolean((process.env['BACKUP_STORAGE_DIR'] || '').trim())
+): BackupStorageHealth {
+  const root = path.resolve(storageRoot);
+  try {
+    if (fs.existsSync(root)) {
+      const st = fs.lstatSync(root);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return {
+          persistentStorageConfigured: isCustomConfigured,
+          writable: false,
+          freeBytes: null,
+          error: 'BACKUP_STORAGE_DIR must be a regular directory, not a symlink or file.',
+        };
+      }
+    } else {
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    }
+    fs.accessSync(root, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    let freeBytes: number | null = null;
+    try {
+      if (typeof fs.statfsSync === 'function') {
+        const statfs = fs.statfsSync(root);
+        freeBytes = Number(statfs.bavail) * Number(statfs.bsize);
+      }
+    } catch {
+      freeBytes = null;
+    }
+    return {
+      persistentStorageConfigured: isCustomConfigured,
+      writable: true,
+      freeBytes: freeBytes !== null && Number.isFinite(freeBytes) ? freeBytes : null,
+    };
+  } catch (err) {
+    return {
+      persistentStorageConfigured: isCustomConfigured,
+      writable: false,
+      freeBytes: null,
+      error: err instanceof Error ? err.message : 'Backup storage directory is not writable.',
+    };
+  }
+}
+
+export interface UploadSessionMeta {
+  uploadId: string;
+  userId: number;
+  serverId: number;
+  fileName: string;
+  backupName: string;
+  description: string;
+  scope: 'full' | 'world' | 'plugins' | 'config';
+  totalSize: number;
+  chunkSizeBytes: number;
+  totalChunks: number;
+  bytesReceived: number;
+  nextChunkIndex: number;
+  expectedSha256?: string;
+  fileLastModified?: number;
+  createdAtMs: number;
+  updatedAtMs?: number;
+}
+
+const UPLOAD_ID_HEX_RE = /^[a-f0-9]{32}$/;
+
+export function writeUploadMetaAtomic(metaPath: string, meta: UploadSessionMeta): void {
+  const dir = path.dirname(metaPath);
+  const tmpPath = path.join(dir, `.session.json.tmp.${process.pid}.${Date.now()}`);
+  const payload = JSON.stringify({ ...meta, updatedAtMs: Date.now() });
+  try {
+    fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
+    const fd = fs.openSync(tmpPath, 'r+');
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, metaPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort temp cleanup
+    }
+    throw err;
+  }
+}
+
+/**
+ * Reconciles session.json against the real part.bin file on disk.
+ * Rejects symlinks and safely truncates any partial trailing bytes from interrupted writes.
+ */
+export function reconcileUploadSessionOnDisk(
+  meta: UploadSessionMeta,
+  partPath: string,
+  metaPath?: string
+): UploadSessionMeta {
+  const st = fs.lstatSync(partPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Upload staging file is a symlink or non-regular file.');
+  }
+  const chunkSize = Math.max(1, Number(meta.chunkSizeBytes));
+  const totalSize = Math.max(0, Number(meta.totalSize));
+  const rawCommitted = Math.min(Math.max(0, Number(meta.bytesReceived || 0)), st.size, totalSize);
+
+  let safeBytes: number;
+  let safeChunkIndex: number;
+  if (rawCommitted === totalSize && totalSize > 0) {
+    safeBytes = totalSize;
+    safeChunkIndex = Math.ceil(totalSize / chunkSize);
+  } else {
+    safeChunkIndex = Math.floor(rawCommitted / chunkSize);
+    safeBytes = safeChunkIndex * chunkSize;
+  }
+
+  if (st.size !== safeBytes) {
+    const fd = fs.openSync(partPath, 'r+');
+    try {
+      fs.ftruncateSync(fd, safeBytes);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  const changed = safeBytes !== meta.bytesReceived || safeChunkIndex !== meta.nextChunkIndex;
+  const reconciled: UploadSessionMeta = {
+    ...meta,
+    bytesReceived: safeBytes,
+    nextChunkIndex: safeChunkIndex,
+    totalChunks: Math.ceil(totalSize / chunkSize),
+  };
+  if (changed && metaPath) {
+    writeUploadMetaAtomic(metaPath, reconciled);
+  }
+  return reconciled;
+}
+
+export type AppendChunkResult =
+  | {
+      ok: true;
+      meta: UploadSessionMeta;
+      progressPercent: number;
+      chunkSha256: string;
+    }
+  | {
+      ok: false;
+      status: 400 | 409 | 413 | 422;
+      code: string;
+      error: string;
+      expectedIndex?: number;
+      expectedBytes?: number;
+    };
+
+/**
+ * Appends one chunk atomically at the exact committed offset with optional per-chunk SHA-256 verification,
+ * full write loop, fsync, size check, rollback on error, and atomic session.json update.
+ */
+export function appendVerifiedUploadChunk(
+  partPath: string,
+  metaPath: string,
+  rawMeta: UploadSessionMeta,
+  chunkIndex: number,
+  chunkBuf: Buffer,
+  expectedChunkSha256?: string
+): AppendChunkResult {
+  const meta = reconcileUploadSessionOnDisk(rawMeta, partPath, metaPath);
+
+  if (!Number.isInteger(chunkIndex) || chunkIndex !== meta.nextChunkIndex) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'CHUNK_INDEX_MISMATCH',
+      error: `Unexpected chunk index ${chunkIndex} (expected ${meta.nextChunkIndex}).`,
+      expectedIndex: meta.nextChunkIndex,
+      expectedBytes: meta.bytesReceived,
+    };
+  }
+  if (!Buffer.isBuffer(chunkBuf) || chunkBuf.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EMPTY_CHUNK',
+      error: 'Chunk body must be non-empty binary data (application/octet-stream).',
+    };
+  }
+  if (chunkBuf.length > meta.chunkSizeBytes) {
+    return {
+      ok: false,
+      status: 413,
+      code: 'CHUNK_TOO_LARGE',
+      error: `Chunk exceeds session chunk size (${meta.chunkSizeBytes} bytes).`,
+    };
+  }
+  if (meta.bytesReceived + chunkBuf.length > meta.totalSize) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'CHUNK_EXCEEDS_TOTAL',
+      error: 'Uploaded chunk exceeds declared total file size.',
+    };
+  }
+
+  const chunkSha256 = crypto.createHash('sha256').update(chunkBuf).digest('hex');
+  const normExpected = typeof expectedChunkSha256 === 'string' ? expectedChunkSha256.trim().toLowerCase() : '';
+  if (normExpected) {
+    if (!isValidSha256Hex(normExpected)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_CHUNK_CHECKSUM',
+        error: 'X-Chunk-SHA256 must be a valid 64-character hexadecimal SHA-256 digest.',
+      };
+    }
+    if (chunkSha256 !== normExpected) {
+      return {
+        ok: false,
+        status: 422,
+        code: 'CHUNK_CHECKSUM_MISMATCH',
+        error: `Chunk ${chunkIndex} failed SHA-256 integrity check during transfer (expected ${normExpected.slice(0, 12)}..., got ${chunkSha256.slice(0, 12)}...). Retry this chunk.`,
+        expectedIndex: meta.nextChunkIndex,
+        expectedBytes: meta.bytesReceived,
+      };
+    }
+  }
+
+  const previousOffset = meta.bytesReceived;
+  const fd = fs.openSync(partPath, 'r+');
+  try {
+    let written = 0;
+    while (written < chunkBuf.length) {
+      const n = fs.writeSync(fd, chunkBuf, written, chunkBuf.length - written, previousOffset + written);
+      if (n <= 0) {
+        throw new Error('Zero bytes written while persisting upload chunk.');
+      }
+      written += n;
+    }
+    fs.fsyncSync(fd);
+    const afterStat = fs.fstatSync(fd);
+    if (afterStat.size !== previousOffset + chunkBuf.length) {
+      throw new Error(
+        `Staging file size mismatch after chunk write (${afterStat.size} vs ${previousOffset + chunkBuf.length}).`
+      );
+    }
+  } catch (err) {
+    try {
+      fs.ftruncateSync(fd, previousOffset);
+      fs.fsyncSync(fd);
+    } catch {
+      // Best-effort rollback
+    }
+    throw err;
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const updatedMeta: UploadSessionMeta = {
+    ...meta,
+    bytesReceived: previousOffset + chunkBuf.length,
+    nextChunkIndex: meta.nextChunkIndex + 1,
+    updatedAtMs: Date.now(),
+  };
+  writeUploadMetaAtomic(metaPath, updatedMeta);
+
+  return {
+    ok: true,
+    meta: updatedMeta,
+    progressPercent: Math.round((updatedMeta.bytesReceived / updatedMeta.totalSize) * 100),
+    chunkSha256,
+  };
+}
+
+export function listResumableUploadSessions(
+  stagingRoot: string,
+  userId: number,
+  serverId: number,
+  ttlMs: number = 24 * 60 * 60 * 1000
+): UploadSessionMeta[] {
+  if (!fs.existsSync(stagingRoot)) return [];
+  const now = Date.now();
+  const out: UploadSessionMeta[] = [];
+  for (const name of fs.readdirSync(stagingRoot)) {
+    if (!UPLOAD_ID_HEX_RE.test(name)) continue;
+    const dir = path.resolve(stagingRoot, name);
+    if (!dir.startsWith(path.resolve(stagingRoot) + path.sep)) continue;
+    const metaPath = path.join(dir, 'session.json');
+    const partPath = path.join(dir, 'part.bin');
+    try {
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+      if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) continue;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionMeta;
+      if (meta.userId !== userId || meta.serverId !== serverId) continue;
+      const refTime = meta.updatedAtMs || meta.createdAtMs || dirStat.mtimeMs;
+      if (now - refTime > ttlMs) continue;
+      const reconciled = reconcileUploadSessionOnDisk(meta, partPath, metaPath);
+      out.push(reconciled);
+    } catch {
+      // Skip malformed staging directory without touching other sessions
+    }
+  }
+  out.sort((a, b) => (b.updatedAtMs || b.createdAtMs) - (a.updatedAtMs || a.createdAtMs));
+  return out;
+}
+
+export function findMatchingResumableSession(
+  stagingRoot: string,
+  userId: number,
+  serverId: number,
+  criteria: {
+    fileName: string;
+    totalSize: number;
+    expectedSha256?: string;
+    fileLastModified?: number;
+  },
+  ttlMs: number = 24 * 60 * 60 * 1000
+): UploadSessionMeta | null {
+  const safeBase = path.basename(criteria.fileName).slice(0, 240);
+  const normSha = criteria.expectedSha256 ? criteria.expectedSha256.trim().toLowerCase() : '';
+  const sessions = listResumableUploadSessions(stagingRoot, userId, serverId, ttlMs);
+  for (const s of sessions) {
+    if (s.fileName !== safeBase || s.totalSize !== criteria.totalSize) continue;
+    if (normSha && s.expectedSha256 && s.expectedSha256.toLowerCase() !== normSha) continue;
+    if (
+      typeof criteria.fileLastModified === 'number' &&
+      criteria.fileLastModified > 0 &&
+      typeof s.fileLastModified === 'number' &&
+      s.fileLastModified > 0 &&
+      s.fileLastModified !== criteria.fileLastModified
+    ) {
+      continue;
+    }
+    return s;
+  }
+  return null;
+}
+

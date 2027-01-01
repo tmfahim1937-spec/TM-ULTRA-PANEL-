@@ -27,13 +27,20 @@ import {
   type ExportFormatId,
 } from '../../utils/archiveFormats.ts';
 import {
+  appendVerifiedUploadChunk,
+  checkBackupStorageHealth,
   classifyBackupStoragePath,
+  findMatchingResumableSession,
   getBackupStorageRoot,
   inspectControlPlaneBackupOnDisk,
   isValidSha256Hex,
+  listResumableUploadSessions,
   persistBackupFileAtomically,
+  reconcileUploadSessionOnDisk,
   resolveSafeControlPlaneBackupFile,
   scanServerBackupDirectory,
+  writeUploadMetaAtomic,
+  type UploadSessionMeta,
 } from '../../utils/backupStorage.ts';
 import { computeEffectiveNodeStatus, formatNodeStatusLabel } from '../../utils/controlPlane.ts';
 import { convertBackupForExport, sha256File, validateArchiveFile } from '../archiveEngine.ts';
@@ -88,22 +95,6 @@ function getSafeUploadDir(uploadId: string): string | null {
   const dir = path.resolve(stagingRoot, uploadId);
   if (!dir.startsWith(stagingRoot + path.sep)) return null;
   return dir;
-}
-
-interface UploadSessionMeta {
-  uploadId: string;
-  userId: number;
-  serverId: number;
-  fileName: string;
-  backupName: string;
-  description: string;
-  scope: 'full' | 'world' | 'plugins' | 'config';
-  totalSize: number;
-  chunkSizeBytes: number;
-  totalChunks: number;
-  bytesReceived: number;
-  nextChunkIndex: number;
-  createdAtMs: number;
 }
 
 function cleanupExpiredUploadSessions() {
@@ -162,15 +153,17 @@ async function requireBackupServerAccess(
   return null;
 }
 
-// 1. Capabilities endpoint (dynamic limits + format specs)
+// 1. Capabilities endpoint (dynamic limits + format specs + storage health)
 backupsRouter.get('/backups/capabilities', requireAuth, (_req, res) => {
   const { maxUploadBytes, chunkSizeBytes } = getBackupUploadLimits();
+  const { root, isCustomConfigured } = getStoragePaths();
   res.json({
     maxUploadBytes,
     chunkSizeBytes,
     maxDirectImportBytes: MAX_DIRECT_IMPORT_BYTES,
     supportedImportFormats: SUPPORTED_IMPORT_FORMATS,
     supportedExportFormats: EXPORT_FORMAT_SPECS,
+    storageHealth: checkBackupStorageHealth(root, isCustomConfigured),
   });
 });
 
@@ -185,7 +178,23 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     .from(backups)
     .where(eq(backups.serverId, srv.id))
     .orderBy(desc(backups.createdAt));
-  const { root: storageRoot, isCustomConfigured } = getStoragePaths();
+  const { root: storageRoot, stagingRoot, isCustomConfigured } = getStoragePaths();
+  const storageHealth = checkBackupStorageHealth(storageRoot, isCustomConfigured);
+  const activeUploads = listResumableUploadSessions(stagingRoot, req.dbUser!.id, srv.id, STAGING_TTL_MS).map((u) => ({
+    uploadId: u.uploadId,
+    fileName: u.fileName,
+    backupName: u.backupName,
+    scope: u.scope,
+    totalSize: u.totalSize,
+    bytesReceived: u.bytesReceived,
+    chunkSizeBytes: u.chunkSizeBytes,
+    totalChunks: u.totalChunks,
+    nextChunkIndex: u.nextChunkIndex,
+    expectedSha256: u.expectedSha256 || '',
+    fileLastModified: u.fileLastModified ?? null,
+    progressPercent: u.totalSize > 0 ? Math.round((u.bytesReceived / u.totalSize) * 100) : 0,
+    updatedAtMs: u.updatedAtMs || u.createdAtMs,
+  }));
   const enrichedBackups = rows.map((b) => ({
     ...b,
     storageInfo: inspectControlPlaneBackupOnDisk(b, storageRoot, { computeChecksum: false }),
@@ -199,6 +208,8 @@ backupsRouter.get('/servers/:id/backups', requireAuth, async (req: AuthRequest, 
     storageUsageBytes,
     s3Configured: Boolean((process.env['S3_BUCKET'] || '').trim() && (process.env['S3_ACCESS_KEY_ID'] || '').trim()),
     persistentStorageConfigured: isCustomConfigured,
+    storageHealth,
+    activeUploads,
     retentionDays: storageCfg?.retentionDays ?? 14,
     maxUploadBytes,
     chunkSizeBytes,
@@ -287,7 +298,75 @@ backupsRouter.post('/servers/:id/backups', requireAuth, async (req: AuthRequest,
   res.status(201).json({ backup: row, operationId: op.id });
 });
 
-// 4. Initialize chunked streaming upload (up to configurable 2 GB limit)
+// 4a. List caller's resumable chunked upload sessions for a server
+backupsRouter.get('/servers/:id/backups/uploads', requireAuth, async (req: AuthRequest, res) => {
+  cleanupExpiredUploadSessions();
+  const serverId = parseInt(String(req.params['id']), 10);
+  const srv = await requireBackupServerAccess(req, res, serverId);
+  if (!srv) return;
+
+  const { stagingRoot } = getStoragePaths();
+  const sessions = listResumableUploadSessions(stagingRoot, req.dbUser!.id, srv.id, STAGING_TTL_MS).map((u) => ({
+    uploadId: u.uploadId,
+    fileName: u.fileName,
+    backupName: u.backupName,
+    scope: u.scope,
+    totalSize: u.totalSize,
+    bytesReceived: u.bytesReceived,
+    chunkSizeBytes: u.chunkSizeBytes,
+    totalChunks: u.totalChunks,
+    nextChunkIndex: u.nextChunkIndex,
+    expectedSha256: u.expectedSha256 || '',
+    fileLastModified: u.fileLastModified ?? null,
+    progressPercent: u.totalSize > 0 ? Math.round((u.bytesReceived / u.totalSize) * 100) : 0,
+    updatedAtMs: u.updatedAtMs || u.createdAtMs,
+  }));
+  res.json({ uploads: sessions });
+});
+
+// 4b. Check exact reconciled status of one resumable upload session
+backupsRouter.get('/servers/:id/backups/uploads/:uploadId', requireAuth, async (req: AuthRequest, res) => {
+  const serverId = parseInt(String(req.params['id']), 10);
+  const uploadId = String(req.params['uploadId'] || '');
+  const srv = await requireBackupServerAccess(req, res, serverId);
+  if (!srv) return;
+
+  const stageDir = getSafeUploadDir(uploadId);
+  if (!stageDir) {
+    res.status(400).json({ error: 'Invalid upload session ID.' });
+    return;
+  }
+  const metaPath = path.join(stageDir, 'session.json');
+  const partPath = path.join(stageDir, 'part.bin');
+  if (!fs.existsSync(metaPath) || !fs.existsSync(partPath)) {
+    res.status(404).json({ error: 'Upload session not found or expired.' });
+    return;
+  }
+  const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionMeta;
+  if (rawMeta.userId !== req.dbUser!.id || rawMeta.serverId !== srv.id) {
+    res.status(403).json({ error: 'Upload session belongs to another user or server.' });
+    return;
+  }
+  const meta = reconcileUploadSessionOnDisk(rawMeta, partPath, metaPath);
+  res.json({
+    uploadId: meta.uploadId,
+    serverId: meta.serverId,
+    fileName: meta.fileName,
+    backupName: meta.backupName,
+    scope: meta.scope,
+    totalSize: meta.totalSize,
+    bytesReceived: meta.bytesReceived,
+    chunkSizeBytes: meta.chunkSizeBytes,
+    totalChunks: meta.totalChunks,
+    nextChunkIndex: meta.nextChunkIndex,
+    expectedSha256: meta.expectedSha256 || '',
+    fileLastModified: meta.fileLastModified ?? null,
+    progressPercent: meta.totalSize > 0 ? Math.round((meta.bytesReceived / meta.totalSize) * 100) : 0,
+    updatedAtMs: meta.updatedAtMs || meta.createdAtMs,
+  });
+});
+
+// 4c. Initialize (or safely resume) a chunked streaming upload (up to configurable 2 GB limit)
 backupsRouter.post('/servers/:id/backups/uploads/init', requireAuth, async (req: AuthRequest, res) => {
   cleanupExpiredUploadSessions();
   const serverId = parseInt(String(req.params['id']), 10);
@@ -301,15 +380,82 @@ backupsRouter.post('/servers/:id/backups/uploads/init', requireAuth, async (req:
     scope: z.enum(['full', 'world', 'plugins', 'config']).default('full'),
     name: z.string().trim().min(1).max(120).optional(),
     description: z.string().max(240).optional(),
+    expectedSha256: z.string().trim().optional(),
+    fileLastModified: z.number().int().nonnegative().optional(),
+    resumeIfMatch: z.boolean().default(true),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid upload initialization payload.' });
     return;
   }
+  const expectedSha256 = (parsed.data.expectedSha256 || '').trim().toLowerCase();
+  if (expectedSha256 && !isValidSha256Hex(expectedSha256)) {
+    res.status(400).json({ error: 'Expected SHA-256 must be a valid 64-character hexadecimal digest.' });
+    return;
+  }
   if (parsed.data.totalSize > maxUploadBytes) {
     res.status(413).json({
       error: `Archive exceeds the configured upload limit of ${(maxUploadBytes / (1024 * 1024 * 1024)).toFixed(2)} GB.`,
+    });
+    return;
+  }
+
+  const { root, stagingRoot, isCustomConfigured } = getStoragePaths();
+  const health = checkBackupStorageHealth(root, isCustomConfigured);
+  if (!health.writable) {
+    res.status(503).json({
+      error: health.error || 'Backup storage directory is not writable. Check BACKUP_STORAGE_DIR permissions.',
+      code: 'STORAGE_NOT_WRITABLE',
+    });
+    return;
+  }
+
+  // Safely resume an existing interrupted session matching this user, server, file name & exact byte size
+  if (parsed.data.resumeIfMatch) {
+    const existing = findMatchingResumableSession(
+      stagingRoot,
+      req.dbUser!.id,
+      srv.id,
+      {
+        fileName: parsed.data.fileName,
+        totalSize: parsed.data.totalSize,
+        ...(expectedSha256 ? { expectedSha256 } : {}),
+        ...(typeof parsed.data.fileLastModified === 'number' ? { fileLastModified: parsed.data.fileLastModified } : {}),
+      },
+      STAGING_TTL_MS
+    );
+    if (existing) {
+      let sessionToReturn = existing;
+      if (expectedSha256 && !existing.expectedSha256) {
+        const metaPath = path.join(stagingRoot, existing.uploadId, 'session.json');
+        sessionToReturn = { ...existing, expectedSha256 };
+        writeUploadMetaAtomic(metaPath, sessionToReturn);
+      }
+      res.status(200).json({
+        resumed: true,
+        uploadId: sessionToReturn.uploadId,
+        serverId: srv.id,
+        chunkSizeBytes: sessionToReturn.chunkSizeBytes,
+        totalChunks: sessionToReturn.totalChunks,
+        bytesReceived: sessionToReturn.bytesReceived,
+        nextChunkIndex: sessionToReturn.nextChunkIndex,
+        progressPercent:
+          sessionToReturn.totalSize > 0
+            ? Math.round((sessionToReturn.bytesReceived / sessionToReturn.totalSize) * 100)
+            : 0,
+        expectedSha256: sessionToReturn.expectedSha256 || '',
+        maxUploadBytes,
+      });
+      return;
+    }
+  }
+
+  const safetyMarginBytes = 64 * 1024 * 1024;
+  if (health.freeBytes !== null && health.freeBytes < parsed.data.totalSize + safetyMarginBytes) {
+    res.status(507).json({
+      error: `Insufficient disk space in backup storage (need ${Math.ceil((parsed.data.totalSize + safetyMarginBytes) / (1024 * 1024))} MB free).`,
+      code: 'INSUFFICIENT_STORAGE',
     });
     return;
   }
@@ -337,22 +483,30 @@ backupsRouter.post('/servers/:id/backups/uploads/init', requireAuth, async (req:
     totalChunks,
     bytesReceived: 0,
     nextChunkIndex: 0,
+    ...(expectedSha256 ? { expectedSha256 } : {}),
+    ...(typeof parsed.data.fileLastModified === 'number' ? { fileLastModified: parsed.data.fileLastModified } : {}),
     createdAtMs: Date.now(),
+    updatedAtMs: Date.now(),
   };
 
-  fs.writeFileSync(path.join(stageDir, 'session.json'), JSON.stringify(meta), { mode: 0o600 });
+  writeUploadMetaAtomic(path.join(stageDir, 'session.json'), meta);
   fs.writeFileSync(path.join(stageDir, 'part.bin'), Buffer.alloc(0), { mode: 0o600 });
 
   res.status(201).json({
+    resumed: false,
     uploadId,
     serverId: srv.id,
     chunkSizeBytes,
     totalChunks,
+    bytesReceived: 0,
+    nextChunkIndex: 0,
+    progressPercent: 0,
+    expectedSha256: expectedSha256 || '',
     maxUploadBytes,
   });
 });
 
-// 5. Append one binary chunk to staging file (streaming to disk, bounded memory)
+// 5. Append one binary chunk atomically with optional X-Chunk-SHA256 integrity verification
 backupsRouter.put(
   '/servers/:id/backups/uploads/:uploadId/chunk',
   requireAuth,
@@ -375,59 +529,45 @@ backupsRouter.put(
       return;
     }
 
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionMeta;
-    if (meta.userId !== req.dbUser!.id || meta.serverId !== srv.id) {
+    const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionMeta;
+    if (rawMeta.userId !== req.dbUser!.id || rawMeta.serverId !== srv.id) {
       res.status(403).json({ error: 'Upload session belongs to another user or server.' });
       return;
     }
 
     const index = parseInt(String(req.query['index'] ?? ''), 10);
-    if (!Number.isInteger(index) || index !== meta.nextChunkIndex) {
-      res.status(409).json({
-        error: `Unexpected chunk index ${String(req.query['index'])} (expected ${meta.nextChunkIndex}).`,
-        expectedIndex: meta.nextChunkIndex,
-      });
-      return;
-    }
-
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-      res.status(400).json({ error: 'Chunk body must be non-empty binary data (application/octet-stream).' });
-      return;
-    }
-    if (req.body.length > meta.chunkSizeBytes) {
-      res.status(413).json({ error: `Chunk exceeds session chunk size (${meta.chunkSizeBytes} bytes).` });
-      return;
-    }
-    if (meta.bytesReceived + req.body.length > meta.totalSize) {
-      res.status(400).json({ error: 'Uploaded chunk exceeds declared total file size.' });
-      return;
-    }
-
-    // Append atomically at the exact file offset
-    const fd = fs.openSync(partPath, 'r+');
+    const chunkShaHeader = typeof req.headers['x-chunk-sha256'] === 'string' ? req.headers['x-chunk-sha256'] : undefined;
     try {
-      fs.writeSync(fd, req.body, 0, req.body.length, meta.bytesReceived);
-    } finally {
-      fs.closeSync(fd);
+      const result = appendVerifiedUploadChunk(partPath, metaPath, rawMeta, index, req.body, chunkShaHeader);
+      if (!result.ok) {
+        res.status(result.status).json({
+          error: result.error,
+          code: result.code,
+          ...(result.expectedIndex !== undefined ? { expectedIndex: result.expectedIndex } : {}),
+          ...(result.expectedBytes !== undefined ? { expectedBytes: result.expectedBytes } : {}),
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        uploadId,
+        chunkIndex: index,
+        chunkSha256: result.chunkSha256,
+        bytesReceived: result.meta.bytesReceived,
+        totalSize: result.meta.totalSize,
+        progressPercent: result.progressPercent,
+        nextChunkIndex: result.meta.nextChunkIndex,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to write upload chunk safely.',
+      });
     }
-
-    meta.bytesReceived += req.body.length;
-    meta.nextChunkIndex += 1;
-    fs.writeFileSync(metaPath, JSON.stringify(meta), { mode: 0o600 });
-
-    res.json({
-      ok: true,
-      uploadId,
-      chunkIndex: index,
-      bytesReceived: meta.bytesReceived,
-      totalSize: meta.totalSize,
-      progressPercent: Math.round((meta.bytesReceived / meta.totalSize) * 100),
-      nextChunkIndex: meta.nextChunkIndex,
-    });
   }
 );
 
-// 6. Complete chunked upload: magic-byte detect -> integrity/security validate -> store + record in PostgreSQL
+// 6. Complete chunked upload: reconcile -> verify exact size & SHA-256 -> magic-byte & integrity check -> durable atomic store
 backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAuth, async (req: AuthRequest, res) => {
   const serverId = parseInt(String(req.params['id']), 10);
   const uploadId = String(req.params['uploadId'] || '');
@@ -448,18 +588,43 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
 
   let cleanupStage = true;
   try {
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionMeta;
-    if (meta.userId !== req.dbUser!.id || meta.serverId !== srv.id) {
+    const rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionMeta;
+    if (rawMeta.userId !== req.dbUser!.id || rawMeta.serverId !== srv.id) {
       cleanupStage = false;
       res.status(403).json({ error: 'Upload session belongs to another user or server.' });
       return;
     }
 
+    const meta = reconcileUploadSessionOnDisk(rawMeta, partPath, metaPath);
     const st = fs.lstatSync(partPath);
     if (st.size !== meta.totalSize || meta.bytesReceived !== meta.totalSize) {
       cleanupStage = false;
       res.status(400).json({
         error: `Upload is incomplete: received ${st.size} of ${meta.totalSize} bytes.`,
+        code: 'UPLOAD_INCOMPLETE',
+        bytesReceived: meta.bytesReceived,
+        nextChunkIndex: meta.nextChunkIndex,
+      });
+      return;
+    }
+
+    const checksum = await sha256File(partPath);
+    const optionalBodySha =
+      typeof (req.body as { expectedSha256?: unknown } | undefined)?.expectedSha256 === 'string'
+        ? ((req.body as { expectedSha256: string }).expectedSha256 || '').trim().toLowerCase()
+        : '';
+    const expectedSha256 = (optionalBodySha || meta.expectedSha256 || '').trim().toLowerCase();
+    if (expectedSha256 && !isValidSha256Hex(expectedSha256)) {
+      cleanupStage = false;
+      res.status(400).json({ error: 'Expected SHA-256 must be a valid 64-character hexadecimal digest.' });
+      return;
+    }
+    if (expectedSha256 && checksum.toLowerCase() !== expectedSha256) {
+      res.status(409).json({
+        error: `SHA-256 checksum mismatch after upload: expected ${expectedSha256}, received ${checksum}. Archive was NOT marked verified; please re-import the original file.`,
+        errorCode: 'CHECKSUM_MISMATCH',
+        expectedSha256,
+        actualSha256: checksum,
       });
       return;
     }
@@ -475,7 +640,6 @@ backupsRouter.post('/servers/:id/backups/uploads/:uploadId/complete', requireAut
     }
 
     const formatSpec = FORMAT_BY_ID[validation.format];
-    const checksum = await sha256File(partPath);
     const mc = validation.minecraftContents;
     const contentHints = [
       mc.worlds.length > 0 ? `worlds: ${mc.worlds.join(', ')}` : '',

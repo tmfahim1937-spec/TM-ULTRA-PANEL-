@@ -79,6 +79,62 @@ interface UploadErrorState {
   message: string;
 }
 
+interface ResumableUploadInfo {
+  uploadId: string;
+  fileName: string;
+  backupName: string;
+  scope: 'full' | 'world' | 'plugins' | 'config';
+  totalSize: number;
+  bytesReceived: number;
+  chunkSizeBytes: number;
+  totalChunks: number;
+  nextChunkIndex: number;
+  expectedSha256?: string;
+  fileLastModified?: number | null;
+  progressPercent: number;
+  updatedAtMs: number;
+}
+
+interface StorageHealthInfo {
+  persistentStorageConfigured: boolean;
+  writable: boolean;
+  freeBytes: number | null;
+  error?: string;
+}
+
+async function computeBlobSha256Hex(blob: Blob): Promise<string | null> {
+  try {
+    if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+    const ab = await blob.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', ab);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return null;
+  }
+}
+
+async function waitForBrowserOnline(signal: AbortSignal): Promise<void> {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
+  await new Promise<void>((resolve, reject) => {
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Upload paused.', 'AbortError'));
+    };
+    const cleanup = () => {
+      window.removeEventListener('online', onOnline);
+      signal.removeEventListener('abort', onAbort);
+    };
+    window.addEventListener('online', onOnline, { once: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 const IMPORT_EXT_LABELS = [
   '.zip',
   '.tar',
@@ -115,6 +171,8 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const [storageUsageBytes, setStorageUsageBytes] = useState(0);
   const [s3Configured, setS3Configured] = useState(false);
   const [persistentStorageConfigured, setPersistentStorageConfigured] = useState(false);
+  const [storageHealth, setStorageHealth] = useState<StorageHealthInfo | null>(null);
+  const [activeUploads, setActiveUploads] = useState<ResumableUploadInfo[]>([]);
   const [retentionDays, setRetentionDays] = useState(14);
   const [loading, setLoading] = useState(true);
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
@@ -139,6 +197,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const [destServerId, setDestServerId] = useState<number>(serverId);
   const [importScope, setImportScope] = useState<'full' | 'world' | 'plugins' | 'config'>('full');
   const [importLabel, setImportLabel] = useState('');
+  const [expectedSha256, setExpectedSha256] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadPhase, setUploadPhase] = useState<'idle' | 'initializing' | 'uploading' | 'validating'>('idle');
@@ -147,6 +206,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const [uploadTotalBytes, setUploadTotalBytes] = useState(0);
   const [uploadSpeedBps, setUploadSpeedBps] = useState(0);
   const [uploadFileName, setUploadFileName] = useState('');
+  const [uploadStatusNote, setUploadStatusNote] = useState('');
   const [uploadError, setUploadError] = useState<UploadErrorState | null>(null);
   const [lastImportSummary, setLastImportSummary] = useState<{
     fileName: string;
@@ -154,7 +214,12 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     validation: BackupValidationSummary;
   } | null>(null);
 
-  const activeUploadRef = useRef<{ abort: AbortController; uploadId: string | null; serverId: number } | null>(null);
+  const activeUploadRef = useRef<{
+    abort: AbortController;
+    uploadId: string | null;
+    serverId: number;
+    paused: boolean;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -206,6 +271,8 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         storageUsageBytes: number;
         s3Configured: boolean;
         persistentStorageConfigured?: boolean;
+        storageHealth?: StorageHealthInfo;
+        activeUploads?: ResumableUploadInfo[];
         retentionDays: number;
         maxUploadBytes?: number;
         chunkSizeBytes?: number;
@@ -214,6 +281,8 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
       setStorageUsageBytes(data.storageUsageBytes || 0);
       setS3Configured(Boolean(data.s3Configured));
       setPersistentStorageConfigured(Boolean(data.persistentStorageConfigured));
+      if (data.storageHealth) setStorageHealth(data.storageHealth);
+      setActiveUploads(Array.isArray(data.activeUploads) ? data.activeUploads : []);
       setRetentionDays(data.retentionDays || 14);
       if (data.maxUploadBytes && data.maxUploadBytes > 0) setMaxUploadBytes(data.maxUploadBytes);
       if (data.chunkSizeBytes && data.chunkSizeBytes > 0) setChunkSizeBytes(data.chunkSizeBytes);
@@ -264,9 +333,31 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     }
   };
 
+  const handlePauseUpload = () => {
+    const active = activeUploadRef.current;
+    if (!active) return;
+    active.paused = true;
+    active.abort.abort();
+  };
+
+  const handleDiscardResumableSession = async (targetSrvId: number, uploadId: string) => {
+    try {
+      const headers = await getAuthHeaders();
+      await fetch(`/api/servers/${targetSrvId}/backups/uploads/${uploadId}`, {
+        method: 'DELETE',
+        headers,
+      });
+      await loadBackups();
+      notify('Pending upload discarded', 'Removed incomplete staging data from server.', 'info');
+    } catch (err) {
+      notify('Discard failed', err instanceof Error ? err.message : 'Error', 'error');
+    }
+  };
+
   const handleCancelUpload = async () => {
     const active = activeUploadRef.current;
     if (!active) return;
+    active.paused = false;
     active.abort.abort();
     if (active.uploadId) {
       try {
@@ -284,6 +375,17 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
   const handleImportFile = async (file: File) => {
     setUploadError(null);
     setLastImportSummary(null);
+    setUploadStatusNote('');
+
+    const normExpectedSha = expectedSha256.trim().toLowerCase();
+    if (normExpectedSha && !/^[a-f0-9]{64}$/.test(normExpectedSha)) {
+      setUploadError({
+        fileName: file.name,
+        code: 'INVALID_SHA256',
+        message: 'Expected SHA-256 must be exactly 64 hexadecimal characters (or leave it blank).',
+      });
+      return;
+    }
 
     if (file.size <= 0) {
       setUploadError({
@@ -302,7 +404,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
       return;
     }
 
-    // Warn subtly in UX only by letting the backend verify real magic bytes — never block valid renamed archives!
+    // Let backend verify real magic bytes — never block valid renamed archives!
     const extHint = inferExtensionFormatHint(file.name);
     const targetServerId = destServerId || serverId;
     const targetServerObj = servers?.find((s) => s.id === targetServerId);
@@ -310,7 +412,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     const labelToUse = (importLabel.trim() || stripArchiveExtension(file.name) || 'Imported Backup').slice(0, 120);
 
     const abort = new AbortController();
-    activeUploadRef.current = { abort, uploadId: null, serverId: targetServerId };
+    activeUploadRef.current = { abort, uploadId: null, serverId: targetServerId, paused: false };
 
     setUploading(true);
     setUploadPhase('initializing');
@@ -323,9 +425,12 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
     let uploadId: string | null = null;
     try {
       const initRes = await apiFetch<{
+        resumed?: boolean;
         uploadId: string;
         chunkSizeBytes: number;
         totalChunks: number;
+        bytesReceived?: number;
+        nextChunkIndex?: number;
       }>(`/api/servers/${targetServerId}/backups/uploads/init`, {
         method: 'POST',
         body: JSON.stringify({
@@ -333,31 +438,54 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
           name: labelToUse,
           scope: importScope,
           totalSize: file.size,
+          fileLastModified: file.lastModified || undefined,
+          expectedSha256: normExpectedSha || undefined,
+          resumeIfMatch: true,
         }),
         signal: abort.signal,
       });
 
       uploadId = initRes.uploadId;
-      activeUploadRef.current = { abort, uploadId, serverId: targetServerId };
+      activeUploadRef.current = { abort, uploadId, serverId: targetServerId, paused: false };
 
       const serverChunkSize = initRes.chunkSizeBytes || chunkSizeBytes;
       const totalChunks = Math.ceil(file.size / serverChunkSize);
+      let index = Math.max(0, Number(initRes.nextChunkIndex || 0));
+      let sentBytes = Math.min(file.size, Math.max(0, Number(initRes.bytesReceived || 0)));
+      const startedBytes = sentBytes;
       const startedAt = performance.now();
-      let sentBytes = 0;
+
+      setUploadedBytes(sentBytes);
+      setUploadProgress(Math.min(99, Math.round((sentBytes / file.size) * 100)));
+      if (initRes.resumed && sentBytes > 0) {
+        setUploadStatusNote(`Resumed at ${formatBytes(sentBytes)} (chunk ${index + 1}/${totalChunks})`);
+        notify(
+          'Upload resumed',
+          `Continuing ${file.name} from ${formatBytes(sentBytes)} / ${formatBytes(file.size)}.`,
+          'info'
+        );
+      }
 
       setUploadPhase('uploading');
 
-      for (let index = 0; index < totalChunks; index++) {
+      while (index < totalChunks) {
         if (abort.signal.aborted) {
-          throw new DOMException('Upload cancelled by user.', 'AbortError');
+          throw new DOMException(
+            activeUploadRef.current?.paused ? 'Upload paused.' : 'Upload cancelled by user.',
+            'AbortError'
+          );
         }
         const start = index * serverChunkSize;
         const end = Math.min(start + serverChunkSize, file.size);
         const blob = file.slice(start, end);
+        const chunkSha = await computeBlobSha256Hex(blob);
 
+        let syncedFromConflict = false;
         let lastErr: Error | null = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
+
+        for (let attempt = 0; attempt < 6; attempt++) {
           try {
+            await waitForBrowserOnline(abort.signal);
             const headers = await getAuthHeaders();
             const res = await fetch(
               `/api/servers/${targetServerId}/backups/uploads/${uploadId}/chunk?index=${index}`,
@@ -366,6 +494,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                 headers: {
                   ...headers,
                   'Content-Type': 'application/octet-stream',
+                  ...(chunkSha ? { 'X-Chunk-SHA256': chunkSha } : {}),
                 },
                 body: blob,
                 signal: abort.signal,
@@ -373,45 +502,82 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
             );
             if (!res.ok) {
               const errBody = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-              // Do not retry client errors (except 409/429) unless transient
-              if (res.status >= 400 && res.status < 500 && res.status !== 409 && res.status !== 429) {
-                throw new Error(errBody.error || `Chunk ${index + 1} rejected (HTTP ${res.status}).`);
-              }
-              if (res.status === 409 && typeof errBody.expectedIndex === 'number' && errBody.expectedIndex > index) {
-                // Server already persisted this chunk from a prior retry
+              if (res.status === 409 && typeof errBody.expectedIndex === 'number') {
+                index = errBody.expectedIndex;
+                sentBytes =
+                  typeof errBody.expectedBytes === 'number'
+                    ? errBody.expectedBytes
+                    : Math.min(file.size, index * serverChunkSize);
+                setUploadedBytes(sentBytes);
+                setUploadProgress(Math.min(99, Math.round((sentBytes / file.size) * 100)));
+                syncedFromConflict = true;
                 lastErr = null;
                 break;
               }
+              if (res.status >= 400 && res.status < 500 && res.status !== 422 && res.status !== 429) {
+                throw new Error(errBody.error || `Chunk ${index + 1} rejected (HTTP ${res.status}).`);
+              }
               throw new Error(errBody.error || `Chunk ${index + 1} failed (HTTP ${res.status}).`);
             }
+            const okBody = (await res.json().catch(() => ({}))) as {
+              bytesReceived?: number;
+              nextChunkIndex?: number;
+            };
+            sentBytes = typeof okBody.bytesReceived === 'number' ? okBody.bytesReceived : end;
+            index = typeof okBody.nextChunkIndex === 'number' ? okBody.nextChunkIndex : index + 1;
+            setUploadStatusNote(`Chunk ${index}/${totalChunks}`);
             lastErr = null;
             break;
           } catch (err) {
             if (abort.signal.aborted) throw err;
             lastErr = err instanceof Error ? err : new Error('Network error uploading chunk.');
-            if (attempt < 2) {
-              await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+            // Re-sync exact server offset in case the response was lost after server persisted the chunk
+            if (attempt >= 1 && uploadId) {
+              try {
+                const statusRes = await apiFetch<{ nextChunkIndex?: number; bytesReceived?: number }>(
+                  `/api/servers/${targetServerId}/backups/uploads/${uploadId}`,
+                  { signal: abort.signal }
+                );
+                if (typeof statusRes.nextChunkIndex === 'number' && statusRes.nextChunkIndex > index) {
+                  index = statusRes.nextChunkIndex;
+                  sentBytes = Number(statusRes.bytesReceived ?? Math.min(file.size, index * serverChunkSize));
+                  syncedFromConflict = true;
+                  lastErr = null;
+                  break;
+                }
+              } catch {
+                // Continue backoff retry
+              }
+            }
+            if (attempt < 5) {
+              const delayMs = Math.min(12_000, 800 * Math.pow(2, attempt));
+              setUploadStatusNote(`Connection hiccup — retrying chunk ${index + 1}/${totalChunks} (${attempt + 2}/6)…`);
+              await new Promise((r) => setTimeout(r, delayMs));
             }
           }
         }
         if (lastErr) throw lastErr;
+        if (syncedFromConflict) continue;
 
-        sentBytes = end;
         setUploadedBytes(sentBytes);
         setUploadProgress(Math.min(99, Math.round((sentBytes / file.size) * 100)));
         const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
-        setUploadSpeedBps(sentBytes / elapsedSec);
+        setUploadSpeedBps(Math.max(0, (sentBytes - startedBytes) / elapsedSec));
       }
 
       setUploadPhase('validating');
       setUploadProgress(100);
+      setUploadStatusNote('Verifying SHA-256 checksum & archive integrity on server…');
 
       const completeHeaders = await getAuthHeaders();
       const completeRes = await fetch(
         `/api/servers/${targetServerId}/backups/uploads/${uploadId}/complete`,
         {
           method: 'POST',
-          headers: completeHeaders,
+          headers: { ...completeHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(normExpectedSha ? { expectedSha256: normExpectedSha } : {}),
+          }),
           signal: abort.signal,
         }
       );
@@ -423,30 +589,29 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         validation?: BackupValidationSummary;
       };
       if (!completeRes.ok || !completePayload.ok) {
-        const msg =
-          completePayload.error ||
-          `Archive validation failed (HTTP ${completeRes.status}).`;
+        const msg = completePayload.error || `Archive validation failed (HTTP ${completeRes.status}).`;
         setUploadError({
           fileName: file.name,
           code: completePayload.errorCode || 'VALIDATION_FAILED',
           message: msg,
         });
         notify('Backup import rejected', msg, 'error');
+        if (targetServerId === serverId) await loadBackups();
         return;
       }
 
       setImportLabel('');
+      setExpectedSha256('');
       setLastImportSummary({
         fileName: file.name,
         destLabel,
         validation: completePayload.validation || {},
       });
 
-      const formatLabel = completePayload.validation?.formatLabel || getFormatBadgeLabel(completePayload.backup?.archiveFormat);
+      const formatLabel =
+        completePayload.validation?.formatLabel || getFormatBadgeLabel(completePayload.backup?.archiveFormat);
       const mismatchNote =
-        completePayload.validation?.extensionMismatch && extHint
-          ? ' (format auto-detected from file header)'
-          : '';
+        completePayload.validation?.extensionMismatch && extHint ? ' (format auto-detected from file header)' : '';
       notify(
         'Backup imported & verified',
         `"${completePayload.backup?.name}" saved to ${destLabel} as ${formatLabel}${mismatchNote}.`,
@@ -457,12 +622,25 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
         await loadBackups();
       }
     } catch (err) {
-      if (abort.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (activeUploadRef.current?.paused) {
+        notify(
+          'Upload paused',
+          `Progress saved on server for ${file.name}. Select the same file anytime to resume.`,
+          'info'
+        );
+        if (targetServerId === serverId) await loadBackups();
+      } else if (abort.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         notify('Upload cancelled', `Cancelled upload of ${file.name}.`, 'info');
+        if (targetServerId === serverId) await loadBackups();
       } else {
         const message = err instanceof Error ? err.message : 'Unexpected error uploading backup archive.';
-        setUploadError({ fileName: file.name, code: 'UPLOAD_ERROR', message });
-        notify('Backup import failed', message, 'error');
+        setUploadError({
+          fileName: file.name,
+          code: 'UPLOAD_ERROR',
+          message: `${message} Already-uploaded chunks are preserved—select the same file again to resume.`,
+        });
+        notify('Upload interrupted', 'Chunks saved on server. Re-select the file to resume.', 'warning');
+        if (targetServerId === serverId) await loadBackups();
       }
     } finally {
       activeUploadRef.current = null;
@@ -473,6 +651,7 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
       setUploadTotalBytes(0);
       setUploadSpeedBps(0);
       setUploadFileName('');
+      setUploadStatusNote('');
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -793,10 +972,69 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                 Universal Backup Import (Up to {formatBytes(maxUploadBytes)})
               </h4>
               <p className="text-[11px] text-slate-500">
-                Chunked streaming upload · auto-detects archive format from file header · never runs uploaded scripts
+                Resumable {formatBytes(chunkSizeBytes)} chunks · per-chunk SHA-256 · safe for Android &amp; mobile connections
               </p>
             </div>
+            {storageHealth && (
+              <span
+                className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                  !storageHealth.writable
+                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    : storageHealth.persistentStorageConfigured
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {!storageHealth.writable
+                  ? 'Storage Not Writable'
+                  : storageHealth.persistentStorageConfigured
+                    ? `Persistent Volume${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`
+                    : `Local Disk${storageHealth.freeBytes ? ` · ${formatBytes(storageHealth.freeBytes)} free` : ''}`}
+              </span>
+            )}
           </div>
+
+          {!uploading && activeUploads.length > 0 && (
+            <div className="space-y-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 p-2.5">
+              <p className="text-[11px] font-semibold text-sky-900 dark:text-sky-200">
+                Resumable Upload(s) Saved on Server
+              </p>
+              {activeUploads.map((u) => (
+                <div
+                  key={u.uploadId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-white/70 px-2.5 py-1.5 text-[11px] dark:bg-black/30"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-slate-900 dark:text-white">{u.fileName}</p>
+                    <p className="text-[10px] text-slate-600 dark:text-slate-400">
+                      {formatBytes(u.bytesReceived)} / {formatBytes(u.totalSize)} ({u.progressPercent}%) · chunk{' '}
+                      {u.nextChunkIndex}/{u.totalChunks}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDestServerId(serverId);
+                        if (u.expectedSha256) setExpectedSha256(u.expectedSha256);
+                        fileInputRef.current?.click();
+                      }}
+                      className="rounded-md bg-sky-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-sky-500"
+                    >
+                      Select File to Resume
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDiscardResumableSession(serverId, u.uploadId)}
+                      className="rounded-md border border-rose-500/30 px-2 py-1 text-[10px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <div>
@@ -849,6 +1087,21 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
             </div>
           </div>
 
+          <div>
+            <label className="mb-1 block text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              Expected SHA-256 Checksum (Optional — Verified Before Saving)
+            </label>
+            <input
+              type="text"
+              value={expectedSha256}
+              onChange={(e) => setExpectedSha256(e.target.value.trim())}
+              disabled={uploading}
+              placeholder="64-character hex SHA-256 digest (optional)"
+              spellCheck={false}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-900 outline-none focus:border-emerald-500 dark:border-white/10 dark:bg-black/30 dark:text-white"
+            />
+          </div>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -881,24 +1134,35 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
           >
             {uploading ? (
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex min-w-0 items-center gap-2 font-medium text-slate-900 dark:text-white">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-500" />
                     <span className="truncate">
                       {uploadPhase === 'initializing'
                         ? `Preparing ${uploadFileName}…`
                         : uploadPhase === 'validating'
-                          ? `Detecting format & checking integrity: ${uploadFileName}`
+                          ? `Validating ${uploadFileName}`
                           : `Uploading ${uploadFileName}`}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleCancelUpload()}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
-                  >
-                    <X className="h-3 w-3" /> Cancel
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {uploadPhase === 'uploading' && (
+                      <button
+                        type="button"
+                        onClick={handlePauseUpload}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                      >
+                        Pause
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelUpload()}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+                    >
+                      <X className="h-3 w-3" /> Cancel
+                    </button>
+                  </div>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-white/10">
                   <div
@@ -911,11 +1175,10 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                     {formatBytes(uploadedBytes)} / {formatBytes(uploadTotalBytes)} ({uploadProgress}%)
                   </span>
                   <span>
-                    {uploadPhase === 'validating'
-                      ? 'Verifying checksum, headers & path safety…'
-                      : uploadSpeedBps > 0
+                    {uploadStatusNote ||
+                      (uploadSpeedBps > 0
                         ? `${formatBytes(uploadSpeedBps)}/s · ${formatBytes(chunkSizeBytes)} chunks`
-                        : `${formatBytes(chunkSizeBytes)} chunks`}
+                        : `${formatBytes(chunkSizeBytes)} chunks`)}
                   </span>
                 </div>
               </div>
@@ -925,10 +1188,13 @@ export function ServerBackupCenter({ serverId, serverName, servers, notify }: Se
                   <FolderArchive className="mt-0.5 h-5 w-5 shrink-0 text-emerald-500" />
                   <div>
                     <p className="text-xs font-medium text-slate-800 dark:text-slate-100">
-                      Drop any supported backup archive here, or choose a file
+                      Choose or drop your archive directly from your device (Android, PC, or tablet)
                     </p>
                     <p className="mt-1 font-mono text-[10px] leading-relaxed text-slate-500 dark:text-slate-400">
                       {IMPORT_EXT_LABELS.join(' · ')}
+                    </p>
+                    <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                      On Android, tap Pause before switching apps or just re-select the same file later—uploads resume automatically.
                     </p>
                   </div>
                 </div>

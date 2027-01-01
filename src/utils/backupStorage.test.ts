@@ -5,12 +5,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  appendVerifiedUploadChunk,
+  checkBackupStorageHealth,
   classifyBackupStoragePath,
+  findMatchingResumableSession,
   getBackupStorageRoot,
   inspectControlPlaneBackupOnDisk,
+  listResumableUploadSessions,
   persistBackupFileAtomically,
+  reconcileUploadSessionOnDisk,
   resolveSafeControlPlaneBackupFile,
   scanServerBackupDirectory,
+  sha256FileSync,
+  writeUploadMetaAtomic,
+  type UploadSessionMeta,
 } from './backupStorage.ts';
 
 function withTempDir(fn: (dir: string) => void) {
@@ -241,6 +249,137 @@ describe('backupStorage helpers', () => {
       // Confirm non-destructive: both files still exist
       assert.equal(fs.existsSync(path.join(srvDir, name1)), true);
       assert.equal(fs.existsSync(path.join(srvDir, name2)), true);
+    });
+  });
+
+  it('checks BACKUP_STORAGE_DIR health and rejects symlinked storage roots', () => {
+    withTempDir((root) => {
+      const validDir = path.join(root, 'persistent');
+      const okHealth = checkBackupStorageHealth(validDir, true);
+      assert.equal(okHealth.persistentStorageConfigured, true);
+      assert.equal(okHealth.writable, true);
+      assert.ok(fs.existsSync(validDir));
+
+      const symDir = path.join(root, 'sym-backups');
+      fs.symlinkSync(validDir, symDir);
+      const badHealth = checkBackupStorageHealth(symDir, true);
+      assert.equal(badHealth.writable, false);
+      assert.match(badHealth.error || '', /symlink/i);
+    });
+  });
+
+  it('resumes interrupted chunked uploads, truncates partial trailing bytes, rejects bad chunk SHA-256, and verifies exact 384,529,956-byte transfer', () => {
+    withTempDir((root) => {
+      const stagingRoot = path.join(root, '.uploads');
+      const uploadId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      const stageDir = path.join(stagingRoot, uploadId);
+      fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+
+      const totalSize = 384_529_956; // Exact byte size of New Folder.7z
+      const chunkSizeBytes = 4 * 1024 * 1024; // 4 MiB mobile-friendly chunks
+      const totalChunks = Math.ceil(totalSize / chunkSizeBytes);
+      const metaPath = path.join(stageDir, 'session.json');
+      const partPath = path.join(stageDir, 'part.bin');
+
+      // Reusable deterministic 4 MiB pattern chunk (with final remainder slice) to verify exact byte fidelity fast
+      const fullChunk = Buffer.alloc(chunkSizeBytes, 0x5a);
+      fullChunk.write('7z\xbc\xaf\x27\x1c', 0, 'binary');
+      const fullChunkSha = crypto.createHash('sha256').update(fullChunk).digest('hex');
+
+      const hash = crypto.createHash('sha256');
+      for (let i = 0; i < totalChunks; i++) {
+        const len = Math.min(chunkSizeBytes, totalSize - i * chunkSizeBytes);
+        hash.update(len === chunkSizeBytes ? fullChunk : fullChunk.subarray(0, len));
+      }
+      const expectedTotalSha = hash.digest('hex');
+
+      const initMeta: UploadSessionMeta = {
+        uploadId,
+        userId: 7,
+        serverId: 6,
+        fileName: 'New Folder.7z',
+        backupName: 'New Folder',
+        description: '',
+        scope: 'full',
+        totalSize,
+        chunkSizeBytes,
+        totalChunks,
+        bytesReceived: 0,
+        nextChunkIndex: 0,
+        expectedSha256: expectedTotalSha,
+        fileLastModified: 1735689000000,
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      };
+      writeUploadMetaAtomic(metaPath, initMeta);
+      fs.writeFileSync(partPath, Buffer.alloc(0), { mode: 0o600 });
+
+      // Upload first 35 chunks, then simulate a network drop with corrupt trailing partial bytes
+      let meta = initMeta;
+      for (let i = 0; i < 35; i++) {
+        const res = appendVerifiedUploadChunk(partPath, metaPath, meta, i, fullChunk, fullChunkSha);
+        assert.equal(res.ok, true);
+        if (res.ok) meta = res.meta;
+      }
+      assert.equal(meta.bytesReceived, 35 * chunkSizeBytes);
+
+      // Simulate crash leaving 12,345 uncommitted garbage bytes at the end of part.bin
+      fs.appendFileSync(partPath, Buffer.alloc(12_345, 0xff));
+      const matched = findMatchingResumableSession(stagingRoot, 7, 6, {
+        fileName: 'New Folder.7z',
+        totalSize,
+        expectedSha256: expectedTotalSha,
+        fileLastModified: 1735689000000,
+      });
+      assert.ok(matched);
+      assert.equal(matched!.uploadId, uploadId);
+      assert.equal(matched!.nextChunkIndex, 35);
+      assert.equal(matched!.bytesReceived, 35 * chunkSizeBytes);
+      assert.equal(fs.lstatSync(partPath).size, 35 * chunkSizeBytes, 'partial trailing bytes must be truncated');
+
+      // Wrong user must NOT see the session
+      assert.equal(listResumableUploadSessions(stagingRoot, 999, 6).length, 0);
+
+      // Out-of-order chunk returns 409 with exact expectedIndex & expectedBytes
+      const ooo = appendVerifiedUploadChunk(partPath, metaPath, matched!, 40, fullChunk, fullChunkSha);
+      assert.equal(ooo.ok, false);
+      if (!ooo.ok) {
+        assert.equal(ooo.status, 409);
+        assert.equal(ooo.expectedIndex, 35);
+        assert.equal(ooo.expectedBytes, 35 * chunkSizeBytes);
+      }
+
+      // Corrupt chunk SHA-256 rejected with 422 without advancing offset
+      const badChunk = appendVerifiedUploadChunk(partPath, metaPath, matched!, 35, fullChunk, '0'.repeat(64));
+      assert.equal(badChunk.ok, false);
+      if (!badChunk.ok) {
+        assert.equal(badChunk.status, 422);
+        assert.equal(badChunk.expectedIndex, 35);
+      }
+      assert.equal(fs.lstatSync(partPath).size, 35 * chunkSizeBytes);
+
+      // Resume from chunk 35 through the final remainder chunk (92 total chunks for 384,529,956 bytes)
+      meta = matched!;
+      for (let i = 35; i < totalChunks; i++) {
+        const len = Math.min(chunkSizeBytes, totalSize - i * chunkSizeBytes);
+        const slice = len === chunkSizeBytes ? fullChunk : fullChunk.subarray(0, len);
+        const sha = crypto.createHash('sha256').update(slice).digest('hex');
+        const res = appendVerifiedUploadChunk(partPath, metaPath, meta, i, slice, sha);
+        assert.equal(res.ok, true);
+        if (res.ok) meta = res.meta;
+      }
+
+      const finalReconciled = reconcileUploadSessionOnDisk(meta, partPath, metaPath);
+      assert.equal(finalReconciled.bytesReceived, totalSize);
+      assert.equal(fs.lstatSync(partPath).size, totalSize);
+      assert.equal(sha256FileSync(partPath), expectedTotalSha);
+
+      // Persist atomically into persistent storage dir and verify mode 0600 + exact SHA-256
+      const destPath = path.join(root, 'srv-6', `backup-15-${expectedTotalSha.slice(0, 12)}.7z`);
+      const persisted = persistBackupFileAtomically(partPath, destPath, totalSize, expectedTotalSha);
+      assert.equal(persisted.sizeBytes, totalSize);
+      assert.equal(persisted.checksum, expectedTotalSha);
+      assert.equal(fs.lstatSync(destPath).mode & 0o777, 0o600);
     });
   });
 });

@@ -63,7 +63,7 @@ export const IMPORT_FILE_ACCEPT_ATTR = [
 ].join(',');
 
 export const DEFAULT_MAX_BACKUP_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
-export const DEFAULT_BACKUP_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_BACKUP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB (resilient for mobile/cellular uploads)
 export const DEFAULT_MAX_ARCHIVE_ENTRIES = 50_000;
 export const DEFAULT_MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
 export const DEFAULT_MAX_COMPRESSION_RATIO = 200;
